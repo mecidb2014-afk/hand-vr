@@ -28,6 +28,7 @@ button.alt{background:none;color:#5ef2c2}
 <ul>
 <li>Наведите кончик указательного пальца на кнопку и задержите.</li>
 <li>Чтобы двигать окно, сделайте щипок на полосе под ним и тяните.</li>
+<li>Чтобы изменить размер, щипните край или угол окна и тяните. Или щипните обеими руками и разводите их.</li>
 <li>Нажимать можно щипком или удержанием пальца на кнопке.</li>
 <li>Двойной щипок в пустом месте прячет и возвращает окна.</li>
 <li>Поиск показывает статьи Википедии. «В Google» выходит из VR.</li>
@@ -52,12 +53,15 @@ const video = $('video'), screen_ = $('screen'), out = screen_.getContext('2d');
 const eye = document.createElement('canvas'), g = eye.getContext('2d');
 const LINKS = [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
 const win = {x: 0, y: 0, s: 1};
+const FOV = 90, MIN_S = .4, MAX_S = 1.4;
+const clampS = v => Math.max(MIN_S, Math.min(MAX_S, v));
+let tracks = [], grab = null, lastHand = null;
 let room = true, click = false;
 let wide = false, seenAt = 0, every = 40;
 let hidden = false, lastPinch = 0;
 let drawn = 0, clock = '', clockAt = -1e9, run;   // room: видеть настоящую комнату
-let detected = 0, shown = null, grab = null, pinched = false;
-let tracker, stream, running = false, stereo = true, lastTime = -1, hands = [];
+let detected = 0;
+let tracker, stream, running = false, stereo = true, lastTime = -1;
 let look = null, home = null, frames = [], layout = '';
 const ui = document.createElement('canvas'), hud = $('hud'), top_ = hud.getContext('2d');
 let videos = ['M7lc1UVf-VE','aqz-KE-bpKQ','jNQXAC9IVRw'], current = 0, paused = false;
@@ -89,8 +93,12 @@ function openVideo() {
     $('stage').append(f); frames.push(f);
   }
 }
+function videoSize(pw, ph) {
+  const width = Math.min(pw * .94, ph * .74 * 16 / 9);
+  return {width, height: width * 9 / 16};
+}
 function placeVideo(eyeWidth, px, py, pw, ph, depth) {
-  const width = Math.min(pw * .94, ph * .74 * 16 / 9), height = width * 9 / 16;
+  const {width, height} = videoSize(pw, ph);
   frames.forEach((f, i) => {
     const x = px + (pw - width) / 2 + (stereo ? (i ? -depth : depth) : 0);
     Object.assign(f.style, {width: width + 'px', height: height + 'px', left: i * eyeWidth + x + 'px', top: py + ph * .03 + 'px',
@@ -152,7 +160,7 @@ function items() {
     return list;
   }
   if (page === 'settings') {
-    row([['Ближе', () => win.s = Math.min(1.3, win.s + .1)], ['Дальше', () => win.s = Math.max(.5, win.s - .1)],
+    row([['Ближе', () => win.s = clampS(win.s + .1)], ['Дальше', () => win.s = clampS(win.s - .1)],
       ['Центр', () => { home = look && {...look}; Object.assign(win, {x: 0, y: 0, s: 1}); }]], .22, .27);
     row([[room ? 'Виртуальный мир' : 'Моя комната', () => room = !room], ['Перевернуть', flip]], .58, .27);
     return list;
@@ -187,7 +195,7 @@ async function loadTracker() {
   const {HandLandmarker, FilesetResolver} = await import(CDN + '/vision_bundle.mjs');
   const files = await FilesetResolver.forVisionTasks(CDN + '/wasm');
   const make = delegate => HandLandmarker.createFromOptions(files, {
-    baseOptions: {modelAssetPath: MODEL, delegate}, runningMode: 'VIDEO', numHands: 1
+    baseOptions: {modelAssetPath: MODEL, delegate}, runningMode: 'VIDEO', numHands: 2, minHandDetectionConfidence: .5, minTrackingConfidence: .4
   });
   try { return await make('GPU'); } catch { return await make('CPU'); }
 }
@@ -216,6 +224,11 @@ async function start(useStereo) {
         width: {ideal: 640}, height: {ideal: 480}, frameRate: {ideal: 60}}});
       wide = true;
     } catch { stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}}); }
+    const track = stream.getVideoTracks()[0], zoom = track.getCapabilities?.().zoom;
+    if (!wide && zoom && zoom.min < 1) try {
+      await track.applyConstraints({advanced: [{zoom: zoom.min}]}); wide = true;
+    } catch {}
+    tracks = []; grab = null;
     video.srcObject = stream;
     await video.play();
     tracker ||= await loadTracker();
@@ -245,6 +258,37 @@ function stop() {
   if (document.fullscreenElement) document.exitFullscreen();
 }
 
+// Фильтр One Euro: неподвижная рука не дрожит, быстрая не отстаёт
+const alpha = (cut, dt) => 1 / (1 + 1 / (2 * Math.PI * cut * dt));
+function updateHands(res, t) {
+  const free = new Set(tracks);
+  res.landmarks.forEach((raw, n) => {
+    let h, best = .3;
+    for (const c of free) {
+      const d = Math.hypot(raw[0].x - c.f[0].x, raw[0].y - c.f[0].y);
+      if (d < best) { best = d; h = c; }
+    }
+    if (h) free.delete(h);
+    else tracks.push(h = {f: raw.map(l => ({x: l.x, y: l.y, vx: 0, vy: 0})), shown: null, seen: t, pinched: false, down: false});
+    const dt = Math.max(.016, Math.min(.2, (t - h.seen) / 1000));
+    const palm = Math.hypot(raw[0].x - raw[9].x, raw[0].y - raw[9].y) || .1;
+    h.f.forEach((f, i) => {
+      for (const [k, v] of [['x', 'vx'], ['y', 'vy']]) {
+        f[v] += ((raw[i][k] - f[k]) / dt - f[v]) * alpha(1, dt);
+        f[k] += (raw[i][k] - f[k]) * alpha(1.5 + 3 * Math.abs(f[v]) / palm, dt);
+      }
+    });
+    h.seen = t;
+    // щипок считаем в 3D, поэтому поворот кисти ему не мешает
+    const p = res.worldLandmarks?.[n] || raw;
+    const d = (a, b) => Math.hypot(p[a].x - p[b].x, p[a].y - p[b].y, (p[a].z || 0) - (p[b].z || 0));
+    const was = h.pinched;
+    h.pinched = d(4, 8) / (d(0, 9) || 1) < (was ? .5 : .32);
+    h.down = h.pinched && !was;
+  });
+  tracks.sort((a, b) => b.seen - a.seen).splice(2);
+}
+
 function frame() {
   if (!running) return;
   const t = performance.now();
@@ -258,7 +302,7 @@ function frame() {
   if (eye.width !== w || eye.height !== H) { eye.width = w; eye.height = H; }
 
   // Видео заполняет область глаза без искажения пропорций
-  const s = wide && stereo ? w * 1.33 / Math.max(video.videoWidth, video.videoHeight)
+  const s = wide && stereo ? w * 1.33 / Math.tan(FOV * Math.PI / 360) / Math.max(video.videoWidth, video.videoHeight)
     : Math.max(w / video.videoWidth, H / video.videoHeight);
   const vw = video.videoWidth * s, vh = video.videoHeight * s;
   const ox = (w - vw) / 2, oy = (H - vh) / 2;
@@ -281,7 +325,8 @@ function frame() {
   let dx = 0, dy = 0;
   if (look) {
     const turn = Math.atan2(Math.sin(look.yaw - home.yaw), Math.cos(look.yaw - home.yaw));
-    dx = -turn * w * (wide && stereo ? .5 : .9); dy = (look.pitch - home.pitch) * w * (wide && stereo ? .5 : .9);
+    const focal = w / 2 / Math.tan(FOV * Math.PI / 360);   // пикселей на радиан
+    dx = -turn * focal; dy = (look.pitch - home.pitch) * focal;
   }
   const depth = stereo ? w * .015 : 0;
   if (ui.width !== w || ui.height !== H) { ui.width = w; ui.height = H; }
@@ -292,10 +337,10 @@ function frame() {
     detected = performance.now();
     lastTime = video.currentTime;
     const res = tracker.detectForVideo(video, performance.now());
-    every = Math.max(30, Math.min(90, (performance.now() - detected) * 2));   // подстраиваемся под телефон
-    if (res.landmarks.length) { hands = [{points: res.landmarks[0]}]; seenAt = detected; }
-    else if (detected - seenAt > 250) hands = [];   // короткая потеря руки не сбивает управление
+    every = Math.max(30, Math.min(90, (performance.now() - detected) * 1.5));   // подстраиваемся под телефон
+    updateHands(res, detected);
   }
+  tracks = tracks.filter(h => performance.now() - h.seen < 250);   // короткая потеря руки не сбивает управление
 
   const now = performance.now(), size = Math.min(w, H) * .14;
   const pw = w * .94 * win.s, ph = H * .64 * win.s;
@@ -335,46 +380,71 @@ function frame() {
     }
   }
 
-  const tips = [], pinches = [];
-  if (!hands.length) { shown = grab = null; pinched = false; }
-  for (const hand of hands) {
-    const goal = hand.points.map(l => ({x: ox + l.x * vw, y: oy + l.y * vh}));
-    const palmNow = Math.hypot(goal[0].x - goal[9].x, goal[0].y - goal[9].y) || 1;
-    // медленное движение сглаживается сильно, быстрое почти без задержки
-    const p = shown = goal.map((t, i) => {
-      if (!shown) return t;
-      const k = Math.min(.85, .15 + Math.hypot(t.x - shown[i].x, t.y - shown[i].y) / palmNow * 2);
-      return {x: shown[i].x + (t.x - shown[i].x) * k, y: shown[i].y + (t.y - shown[i].y) * k};
-    });
-    tips.push(p[8]);
+  const tips = [];
+  const ease = 1 - Math.exp(-step / .025);
+  for (const h of tracks) {
+    const goal = h.f.map(l => ({x: ox + l.x * vw, y: oy + l.y * vh}));
+    const p = h.shown = goal.map((t, i) => h.shown
+      ? {x: h.shown[i].x + (t.x - h.shown[i].x) * ease, y: h.shown[i].y + (t.y - h.shown[i].y) * ease} : t);
+    h.m = {x: (p[4].x + p[8].x) / 2, y: (p[4].y + p[8].y) / 2};
     g.strokeStyle = '#eef3ff'; g.lineWidth = size * .05;
     for (const chain of LINKS) {
       g.beginPath();
       chain.forEach((n, i) => i ? g.lineTo(p[n].x, p[n].y) : g.moveTo(p[n].x, p[n].y));
       g.stroke();
     }
-    g.fillStyle = '#ffd166'; g.beginPath(); g.arc(p[8].x, p[8].y, size * .11, 0, 7); g.fill();
+    g.fillStyle = h.pinched ? '#5ef2c2' : '#ffd166';
+    g.beginPath(); g.arc(p[8].x, p[8].y, size * (h.pinched ? .16 : .11), 0, 7); g.fill();
   }
 
-  // Полоса перемещения: щипок и тащить. Рука ближе к камере или дальше меняет расстояние
+  const buttons = (hidden ? [] : items()).map(b => ({...b, x: px + b.x * pw, y: py + b.y * ph, w: b.w * pw, h: b.h * ph}));
+  // Края, за которые тянут: у YouTube это края самого видео
+  const v = videoSize(pw, ph);
+  const edge = page === 'youtube' ? {x: px + (pw - v.width) / 2, y: py + ph * .03, w: v.width, h: v.height}
+    : {x: px, y: py, w: pw, h: ph};
   const bar = {x: px + pw * .2, y: py + ph * 1.2 + 6, w: pw * .6, h: size * .35};
-  if (shown) {
-    const d = (a, b) => Math.hypot(shown[a].x - shown[b].x, shown[a].y - shown[b].y);
-    const palm = d(0, 9) || 1, was = pinched;
-    pinched = d(4, 8) / palm < (was ? .55 : .35);
-    click = pinched && !was;
-    const m = {x: (shown[4].x + shown[8].x) / 2, y: (shown[4].y + shown[8].y) / 2};
-    if (pinched && !was && m.x > bar.x && m.x < bar.x + bar.w && Math.abs(m.y - bar.y - bar.h / 2) < size * .6)
-      grab = {...m, palm, s: win.s};
-    if (!pinched) grab = null;
-    if (grab) {
-      win.x += (m.x - grab.x) / w; win.y += (m.y - grab.y) / H;
-      win.s = Math.max(.5, Math.min(1.3, grab.s * palm / grab.palm));
-      grab.x = m.x; grab.y = m.y;
+  const inside = (q, r, m) => q.x > r.x - m && q.x < r.x + r.w + m && q.y > r.y - m && q.y < r.y + r.h + m;
+  const m = size * .5;
+  const onButton = q => buttons.some(b => inside(q, b, 0));
+  const onEdge = q => inside(q, edge, m) && !inside(q, edge, -m);
+  const center = {x: px + pw / 2, y: py + ph / 2};
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+  if (grab && (hidden || grab.hands.some(h => !h.pinched || !tracks.includes(h)))) grab = null;
+  const both = tracks.filter(h => h.pinched && !onButton(h.m) && inside(h.m, edge, m));
+  if (!hidden && both.length === 2 && grab?.type !== 'two') {
+    const [a, b] = both;
+    grab = {type: 'two', hands: both, s: win.s, d: Math.max(size * .5, dist(a.m, b.m)),
+      mid: {x: (a.m.x + b.m.x) / 2, y: (a.m.y + b.m.y) / 2}};
+  }
+  if (!grab && !hidden) for (const h of tracks) {
+    if (!h.down || onButton(h.m)) continue;
+    if (inside(h.m, bar, size * .4)) grab = {type: 'move', hands: [h], last: h.m};
+    else if (onEdge(h.m)) grab = {type: 'size', hands: [h], s: win.s, d: Math.max(size, dist(h.m, center))};
+    if (grab) break;
+  }
+  if (grab) {
+    const [a, b] = grab.hands;
+    if (grab.type === 'move') {
+      win.x += (a.m.x - grab.last.x) / w; win.y += (a.m.y - grab.last.y) / H; grab.last = a.m;
+    } else if (grab.type === 'size') win.s = clampS(grab.s * dist(a.m, center) / grab.d);
+    else {
+      const mid = {x: (a.m.x + b.m.x) / 2, y: (a.m.y + b.m.y) / 2};
+      win.s = clampS(grab.s * dist(a.m, b.m) / grab.d);
+      win.x += (mid.x - grab.mid.x) / w; win.y += (mid.y - grab.mid.y) / H; grab.mid = mid;
     }
   }
-  box(bar.x, bar.y, bar.w, bar.h, grab ? '#4c7dff' : '#eef3ffaa');
-  if (grab) tips.length = 0;
+  const clicker = grab ? null : tracks.find(h => h.down);
+  click = !!clicker;
+  if (!grab) tips.push(...tracks.map(h => h.shown[8]));
+  box(bar.x, bar.y, bar.w, bar.h, grab?.type === 'move' ? '#4c7dff' : '#eef3ffaa');
+  if (!hidden) {   // уголки окна
+    u.strokeStyle = grab && grab.type !== 'move' ? '#4c7dff' : '#eef3ff'; u.lineWidth = size * .09;
+    for (const [cx, sx] of [[edge.x, 1], [edge.x + edge.w, -1]])
+      for (const [cy, sy] of [[edge.y, 1], [edge.y + edge.h, -1]]) {
+        u.beginPath(); u.moveTo(cx + sx * size * .45, cy); u.lineTo(cx, cy); u.lineTo(cx, cy + sy * size * .45); u.stroke();
+      }
+  }
 
   if (page === 'run') {
     if (click && !grab && !run.over && run.y === 0) run.v = 1.7;
@@ -398,7 +468,6 @@ function frame() {
 
   if (hidden) u.clearRect(0, 0, w, H);
   frames.forEach(f => f.style.visibility = hidden ? 'hidden' : '');
-  const buttons = (hidden ? [] : items()).map(b => ({...b, x: px + b.x * pw, y: py + b.y * ph, w: b.w * pw, h: b.h * ph}));
   const on = (b, m) => tips.some(t => t.x > b.x - m && t.x < b.x + b.w + m && t.y > b.y - m && t.y < b.y + b.h + m);
   const hit = buttons.find(b => b.id === hover && on(b, size * .08)) || buttons.find(b => on(b, 0));
   if (!hit) { hover = null; block = false; }
@@ -411,9 +480,10 @@ function frame() {
   }
   if (hit && (click || (part === 1 && !fired))) { fired = true; click = false; hit.act(); }
   if (click && !hit && !grab && page !== 'run') {
-    if (now - lastPinch < 500) { hidden = !hidden; lastPinch = 0; } else lastPinch = now;
+    if (now - lastPinch < 500 && clicker === lastHand) { hidden = !hidden; lastPinch = 0; } else { lastPinch = now; lastHand = clicker; }
   }
   click = false;
+  tracks.forEach(h => h.down = false);
 
   top_.clearRect(0, 0, W, H);
   for (let i = 0; i < (stereo ? 2 : 1); i++) {
