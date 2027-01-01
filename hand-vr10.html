@@ -24,12 +24,10 @@ button.alt{background:none;color:#5ef2c2}
 </head>
 <body>
 <main>
-<h1>Orbit OS 10</h1>
+<h1>Orbit OS</h1>
 <ul>
-<li>Наведите кончик указательного пальца на кнопку и задержите.</li>
+<li>Наведите кружок на кнопку и соедините большой и указательный пальцы.</li>
 <li>Чтобы двигать окно, сделайте щипок на полосе под ним и тяните.</li>
-<li>Чтобы изменить размер, щипните край или угол окна и тяните. Для двух рук включите «Рук: 2» в настройках.</li>
-<li>Нажимать можно щипком или удержанием пальца на кнопке.</li>
 <li>Двойной щипок в пустом месте прячет и возвращает окна.</li>
 <li>Поиск показывает статьи Википедии. «В Google» выходит из VR.</li>
 <li>Если у видео нет звука, коснитесь его на экране.</li>
@@ -53,15 +51,13 @@ const video = $('video'), screen_ = $('screen'), out = screen_.getContext('2d');
 const eye = document.createElement('canvas'), g = eye.getContext('2d');
 const LINKS = [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
 const win = {x: 0, y: 0, s: 1};
-const FOV = 90, MIN_S = .4, MAX_S = 1.4;
-const clampS = v => Math.max(MIN_S, Math.min(MAX_S, v));
-let tracks = [], grab = null, lastHand = null, camZoom = .85, cams = [], camAt = 0, twoHands = false;
 let room = true, click = false;
+let faceOn = false, faceModel = null, faceLoading = false, faces = [], lines = [], faceAt = 0;
 let wide = false, seenAt = 0, every = 40;
 let hidden = false, lastPinch = 0;
 let drawn = 0, clock = '', clockAt = -1e9, run;   // room: видеть настоящую комнату
-let detected = 0;
-let tracker, stream, running = false, stereo = true, lastTime = -1;
+let detected = 0, shown = null, grab = null, pinched = false;
+let tracker, stream, running = false, stereo = true, lastTime = -1, hands = [];
 let look = null, home = null, frames = [], layout = '';
 const ui = document.createElement('canvas'), hud = $('hud'), top_ = hud.getContext('2d');
 let videos = ['M7lc1UVf-VE','aqz-KE-bpKQ','jNQXAC9IVRw'], current = 0, paused = false;
@@ -93,12 +89,8 @@ function openVideo() {
     $('stage').append(f); frames.push(f);
   }
 }
-function videoSize(pw, ph) {
-  const width = Math.min(pw * .94, ph * .74 * 16 / 9);
-  return {width, height: width * 9 / 16};
-}
 function placeVideo(eyeWidth, px, py, pw, ph, depth) {
-  const {width, height} = videoSize(pw, ph);
+  const width = Math.min(pw * .94, ph * .74 * 16 / 9), height = width * 9 / 16;
   frames.forEach((f, i) => {
     const x = px + (pw - width) / 2 + (stereo ? (i ? -depth : depth) : 0);
     Object.assign(f.style, {width: width + 'px', height: height + 'px', left: i * eyeWidth + x + 'px', top: py + ph * .03 + 'px',
@@ -160,11 +152,10 @@ function items() {
     return list;
   }
   if (page === 'settings') {
-    row([['Окно больше', () => win.s = clampS(win.s + .1)], ['Окно меньше', () => win.s = clampS(win.s - .1)],
-      ['Центр', () => { home = look && {...look}; Object.assign(win, {x: 0, y: 0, s: 1}); }]], .18, .21);
-    row([['Сменить камеру', nextCamera], ['Камера дальше', () => camZoom = Math.max(.6, camZoom - .1)], ['Камера ближе', () => camZoom = Math.min(1.5, camZoom + .1)]], .42, .21);
+    row([['Ближе', () => win.s = Math.min(1.3, win.s + .1)], ['Дальше', () => win.s = Math.max(.5, win.s - .1)],
+      ['Центр', () => { home = look && {...look}; Object.assign(win, {x: 0, y: 0, s: 1}); }]], .22, .27);
     row([[room ? 'Виртуальный мир' : 'Моя комната', () => room = !room], ['Перевернуть', flip],
-      [twoHands ? 'Рук: 2' : 'Рук: 1', () => { twoHands = !twoHands; tracker.setOptions({numHands: twoHands ? 2 : 1}); }]], .66, .21);
+      [faceOn ? 'Лицо: вкл' : 'Лицо: выкл', () => { faceOn = !faceOn; faces = []; if (faceOn) loadFace(); }]], .58, .27);
     return list;
   }
   if (page === 'search') {
@@ -193,11 +184,24 @@ function items() {
   return list;
 }
 
+async function loadFace() {
+  if (faceModel || faceLoading) return;
+  faceLoading = true;
+  try {
+    const {FaceLandmarker, FilesetResolver} = await import(CDN + '/vision_bundle.mjs');
+    faceModel = await FaceLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(CDN + '/wasm'), {
+      baseOptions: {modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task', delegate: 'GPU'},
+      runningMode: 'VIDEO', numFaces: 2
+    });
+    lines = FaceLandmarker.FACE_LANDMARKS_CONTOURS;
+  } catch (e) { console.warn(e); }   // без контура лица всё остальное работает
+  faceLoading = false;
+}
 async function loadTracker() {
   const {HandLandmarker, FilesetResolver} = await import(CDN + '/vision_bundle.mjs');
   const files = await FilesetResolver.forVisionTasks(CDN + '/wasm');
   const make = delegate => HandLandmarker.createFromOptions(files, {
-    baseOptions: {modelAssetPath: MODEL, delegate}, runningMode: 'VIDEO', numHands: twoHands ? 2 : 1
+    baseOptions: {modelAssetPath: MODEL, delegate}, runningMode: 'VIDEO', numHands: 1
   });
   try { return await make('GPU'); } catch { return await make('CPU'); }
 }
@@ -214,7 +218,7 @@ async function start(useStereo) {
     .then(() => screen.orientation?.lock?.('landscape')).catch(() => {});
   try {
     stream = await navigator.mediaDevices.getUserMedia({
-      video: {facingMode: 'environment', width: {ideal: 1280}, height: {ideal: 960}, frameRate: {ideal: 30}}
+      video: {facingMode: 'environment', width: {ideal: 640}, height: {ideal: 480}, frameRate: {ideal: 60}}
     });
     // Сверхширокая камера 0.5x, если браузер её показывает (названия видны только после разрешения)
     wide = false;
@@ -223,19 +227,15 @@ async function start(useStereo) {
     if (ultra) try {
       stream.getTracks().forEach(t => t.stop());
       stream = await navigator.mediaDevices.getUserMedia({video: {deviceId: {exact: ultra.deviceId},
-        width: {ideal: 1280}, height: {ideal: 960}, frameRate: {ideal: 30}}});
+        width: {ideal: 640}, height: {ideal: 480}, frameRate: {ideal: 60}}});
       wide = true;
     } catch { stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}}); }
-    const track = stream.getVideoTracks()[0], zoom = track.getCapabilities?.().zoom;
-    if (!wide && zoom && zoom.min < 1) try {
-      await track.applyConstraints({advanced: [{zoom: zoom.min}]}); wide = true;
-    } catch {}
-    tracks = []; grab = null;
     video.srcObject = stream;
     await video.play();
     tracker ||= await loadTracker();
     navigator.wakeLock?.request('screen').catch(() => {});
     go('menu');
+    if (faceOn) loadFace();
     hidden = false;
     const id = $('link').value.match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{11})/)?.[1];
     if (id && !videos.includes(id)) videos.unshift(id);
@@ -260,35 +260,6 @@ function stop() {
   if (document.fullscreenElement) document.exitFullscreen();
 }
 
-async function nextCamera() {
-  cams = (await navigator.mediaDevices.enumerateDevices()).filter(d =>
-    d.kind === 'videoinput' && !/front|фронт|передн/i.test(d.label));
-  if (!cams.length) return;
-  const cam = cams[camAt++ % cams.length];
-  stream.getTracks().forEach(t => t.stop());
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({video: {deviceId: {exact: cam.deviceId},
-      width: {ideal: 1280}, height: {ideal: 960}, frameRate: {ideal: 30}}});
-    wide = /ultra|сверхшир/i.test(cam.label);
-  } catch { stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}}); wide = false; }
-  video.srcObject = stream;
-  await video.play();
-}
-function updateHands(res, t) {
-  const free = new Set(tracks);
-  for (const raw of res.landmarks) {
-    let h, best = twoHands ? .3 : Infinity;
-    for (const c of free) {
-      const d = Math.hypot(raw[0].x - c.f[0].x, raw[0].y - c.f[0].y);
-      if (d < best) { best = d; h = c; }
-    }
-    if (h) free.delete(h);
-    else tracks.push(h = {f: raw, shown: null, seen: t, pinched: false, down: false});
-    h.f = raw; h.seen = t;
-  }
-  tracks.sort((a, b) => b.seen - a.seen).splice(twoHands ? 2 : 1);
-}
-
 function frame() {
   if (!running) return;
   const t = performance.now();
@@ -302,7 +273,8 @@ function frame() {
   if (eye.width !== w || eye.height !== H) { eye.width = w; eye.height = H; }
 
   // Видео заполняет область глаза без искажения пропорций
-  const s = w / video.videoWidth * camZoom;
+  const s = wide && stereo ? w * 1.33 / Math.max(video.videoWidth, video.videoHeight)
+    : Math.max(w / video.videoWidth, H / video.videoHeight);
   const vw = video.videoWidth * s, vh = video.videoHeight * s;
   const ox = (w - vw) / 2, oy = (H - vh) / 2;
   for (let i = 0; i < (stereo ? 2 : 1); i++) {
@@ -324,23 +296,38 @@ function frame() {
   let dx = 0, dy = 0;
   if (look) {
     const turn = Math.atan2(Math.sin(look.yaw - home.yaw), Math.cos(look.yaw - home.yaw));
-    const focal = w / 2 / Math.tan(FOV * Math.PI / 360);   // пикселей на радиан
-    dx = -turn * focal; dy = (look.pitch - home.pitch) * focal;
+    dx = -turn * w * (wide && stereo ? .5 : .9); dy = (look.pitch - home.pitch) * w * (wide && stereo ? .5 : .9);
   }
   const depth = stereo ? w * .015 : 0;
   if (ui.width !== w || ui.height !== H) { ui.width = w; ui.height = H; }
   const u = ui.getContext('2d');
   u.clearRect(0, 0, w, H);
 
+  let busy = false;
   if (video.currentTime !== lastTime && performance.now() - detected > every) {
+    busy = true;
     detected = performance.now();
     lastTime = video.currentTime;
     const res = tracker.detectForVideo(video, performance.now());
     every = Math.max(30, Math.min(90, (performance.now() - detected) * 2));   // подстраиваемся под телефон
-    updateHands(res, detected);
+    if (res.landmarks.length) { hands = [{points: res.landmarks[0]}]; seenAt = detected; }
+    else if (detected - seenAt > 250) hands = [];   // короткая потеря руки не сбивает управление
   }
-  tracks = tracks.filter(h => performance.now() - h.seen < 250);   // короткая потеря руки не сбивает управление
 
+  // Лицо ищем в другом кадре, чем руку, чтобы не лагало
+  if (faceOn && room && !busy && faceModel && performance.now() - faceAt > 160) {
+    faceAt = performance.now();
+    faces = faceModel.detectForVideo(video, faceAt).faceLandmarks;
+  }
+  if (faceOn && room) for (const face of faces) {
+    g.save(); g.strokeStyle = '#5ef2ff'; g.lineWidth = 2;
+    g.beginPath();
+    for (const {start, end} of lines) {
+      g.moveTo(ox + face[start].x * vw, oy + face[start].y * vh);
+      g.lineTo(ox + face[end].x * vw, oy + face[end].y * vh);
+    }
+    g.stroke(); g.restore();
+  }
   const now = performance.now(), size = Math.min(w, H) * .14;
   const pw = w * .94 * win.s, ph = H * .64 * win.s;
   const px = (w - pw) / 2 + dx + win.x * w, py = H * .4 - ph / 2 + dy + win.y * H;
@@ -356,7 +343,7 @@ function frame() {
   if (page !== 'youtube') box(px - 8, py - 8, pw + 16, ph + 16, '#1c1e24e0');
   box(px, py + ph * 1.01, pw, ph * .19, '#1c1e24e0');
 
-  const title = {menu: 'Библиотека · камера ' + (wide ? '0.5×' : '1×') + ' · ' + video.videoWidth + '×' + video.videoHeight, settings: 'Настройки', search: query || 'Наберите запрос', bubbles: 'Очки: ' + score,
+  const title = {menu: 'Библиотека · камера ' + (wide ? '0.5×' : '1×'), settings: 'Настройки', search: query || 'Наберите запрос', bubbles: 'Очки: ' + score,
     xo: winner(board) ? 'Победил ' + winner(board) : board.every(Boolean) ? 'Ничья' : 'Вы играете X'}[page];
   if (title) text(title, px + pw / 2, py + ph * .07, size * .38, pw);
 
@@ -379,78 +366,48 @@ function frame() {
     }
   }
 
-  const tips = [];
-  for (const h of tracks) {
-    const goal = h.f.map(l => ({x: ox + l.x * vw, y: oy + l.y * vh}));
+  const tips = [], pinches = [];
+  if (!hands.length) { shown = grab = null; pinched = false; }
+  for (const hand of hands) {
+    const goal = hand.points.map(l => ({x: ox + l.x * vw, y: oy + l.y * vh}));
     const palmNow = Math.hypot(goal[0].x - goal[9].x, goal[0].y - goal[9].y) || 1;
     // медленное движение сглаживается сильно, быстрое почти без задержки
-    const p = h.shown = goal.map((t, i) => {
-      if (!h.shown) return t;
-      const k = Math.min(.85, .15 + Math.hypot(t.x - h.shown[i].x, t.y - h.shown[i].y) / palmNow * 2);
-      return {x: h.shown[i].x + (t.x - h.shown[i].x) * k, y: h.shown[i].y + (t.y - h.shown[i].y) * k};
+    const p = shown = goal.map((t, i) => {
+      if (!shown) return t;
+      const k = Math.min(.85, .15 + Math.hypot(t.x - shown[i].x, t.y - shown[i].y) / palmNow * 2);
+      return {x: shown[i].x + (t.x - shown[i].x) * k, y: shown[i].y + (t.y - shown[i].y) * k};
     });
-    const d = (a, b) => Math.hypot(p[a].x - p[b].x, p[a].y - p[b].y), was = h.pinched;
-    h.pinched = d(4, 8) / (d(0, 9) || 1) < (was ? .55 : .35);
-    h.down = h.pinched && !was;
-    h.m = {x: (p[4].x + p[8].x) / 2, y: (p[4].y + p[8].y) / 2};
+    tips.push({x: (p[4].x + p[8].x) / 2, y: (p[4].y + p[8].y) / 2});
     g.strokeStyle = '#eef3ff'; g.lineWidth = size * .05;
     for (const chain of LINKS) {
       g.beginPath();
       chain.forEach((n, i) => i ? g.lineTo(p[n].x, p[n].y) : g.moveTo(p[n].x, p[n].y));
       g.stroke();
     }
-    g.fillStyle = h.pinched ? '#5ef2c2' : '#ffd166';
-    g.beginPath(); g.arc(p[8].x, p[8].y, size * (h.pinched ? .16 : .11), 0, 7); g.fill();
+    const c = tips[tips.length - 1];
+    g.fillStyle = g.strokeStyle = '#ffd166'; g.lineWidth = 3;
+    g.beginPath(); g.arc(c.x, c.y, size * .14, 0, 7); pinched ? g.fill() : g.stroke();
   }
 
-  const buttons = (hidden ? [] : items()).map(b => ({...b, x: px + b.x * pw, y: py + b.y * ph, w: b.w * pw, h: b.h * ph}));
-  // Края, за которые тянут: у YouTube это края самого видео
-  const v = videoSize(pw, ph);
-  const edge = page === 'youtube' ? {x: px + (pw - v.width) / 2, y: py + ph * .03, w: v.width, h: v.height}
-    : {x: px, y: py, w: pw, h: ph};
+  // Полоса перемещения: щипок и тащить. Рука ближе к камере или дальше меняет расстояние
   const bar = {x: px + pw * .2, y: py + ph * 1.2 + 6, w: pw * .6, h: size * .35};
-  const inside = (q, r, m) => q.x > r.x - m && q.x < r.x + r.w + m && q.y > r.y - m && q.y < r.y + r.h + m;
-  const m = size * .5;
-  const onButton = q => buttons.some(b => inside(q, b, 0));
-  const onEdge = q => inside(q, edge, m) && !inside(q, edge, -m);
-  const center = {x: px + pw / 2, y: py + ph / 2};
-  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-
-  if (grab && (hidden || grab.hands.some(h => !h.pinched || !tracks.includes(h)))) grab = null;
-  const both = tracks.filter(h => h.pinched && !onButton(h.m) && inside(h.m, edge, m));
-  if (!hidden && both.length === 2 && grab?.type !== 'two') {
-    const [a, b] = both;
-    grab = {type: 'two', hands: both, s: win.s, d: Math.max(size * .5, dist(a.m, b.m)),
-      mid: {x: (a.m.x + b.m.x) / 2, y: (a.m.y + b.m.y) / 2}};
-  }
-  if (!grab && !hidden) for (const h of tracks) {
-    if (!h.down || onButton(h.m)) continue;
-    if (inside(h.m, bar, size * .4)) grab = {type: 'move', hands: [h], last: h.m};
-    else if (onEdge(h.m)) grab = {type: 'size', hands: [h], s: win.s, d: Math.max(size, dist(h.m, center))};
-    if (grab) break;
-  }
-  if (grab) {
-    const [a, b] = grab.hands;
-    if (grab.type === 'move') {
-      win.x += (a.m.x - grab.last.x) / w; win.y += (a.m.y - grab.last.y) / H; grab.last = a.m;
-    } else if (grab.type === 'size') win.s = clampS(grab.s * dist(a.m, center) / grab.d);
-    else {
-      const mid = {x: (a.m.x + b.m.x) / 2, y: (a.m.y + b.m.y) / 2};
-      win.s = clampS(grab.s * dist(a.m, b.m) / grab.d);
-      win.x += (mid.x - grab.mid.x) / w; win.y += (mid.y - grab.mid.y) / H; grab.mid = mid;
+  if (shown) {
+    const d = (a, b) => Math.hypot(shown[a].x - shown[b].x, shown[a].y - shown[b].y);
+    const palm = d(0, 9) || 1, was = pinched;
+    pinched = d(4, 8) / palm < (was ? .75 : .5);
+    click = pinched && !was;
+    const m = {x: (shown[4].x + shown[8].x) / 2, y: (shown[4].y + shown[8].y) / 2};
+    if (pinched && !was && m.x > bar.x - size * .5 && m.x < bar.x + bar.w + size * .5 && Math.abs(m.y - bar.y - bar.h / 2) < size * .8)
+      grab = {...m, palm, s: win.s};
+    if (!pinched) grab = null;
+    if (grab) {
+      win.x += (m.x - grab.x) / w; win.y += (m.y - grab.y) / H;
+      win.s = Math.max(.5, Math.min(1.3, grab.s * palm / grab.palm));
+      grab.x = m.x; grab.y = m.y;
     }
   }
-  const clicker = grab ? null : tracks.find(h => h.down);
-  click = !!clicker;
-  if (!grab) tips.push(...tracks.map(h => h.shown[8]));
-  box(bar.x, bar.y, bar.w, bar.h, grab?.type === 'move' ? '#4c7dff' : '#eef3ffaa');
-  if (!hidden) {   // уголки окна
-    u.strokeStyle = grab && grab.type !== 'move' ? '#4c7dff' : '#eef3ff'; u.lineWidth = size * .09;
-    for (const [cx, sx] of [[edge.x, 1], [edge.x + edge.w, -1]])
-      for (const [cy, sy] of [[edge.y, 1], [edge.y + edge.h, -1]]) {
-        u.beginPath(); u.moveTo(cx + sx * size * .45, cy); u.lineTo(cx, cy); u.lineTo(cx, cy + sy * size * .45); u.stroke();
-      }
-  }
+  box(bar.x, bar.y, bar.w, bar.h, grab ? '#4c7dff' : '#eef3ffaa');
+  if (grab) tips.length = 0;
 
   if (page === 'run') {
     if (click && !grab && !run.over && run.y === 0) run.v = 1.7;
@@ -474,19 +431,19 @@ function frame() {
 
   if (hidden) u.clearRect(0, 0, w, H);
   frames.forEach(f => f.style.visibility = hidden ? 'hidden' : '');
+  const buttons = (hidden ? [] : items()).map(b => ({...b, x: px + b.x * pw, y: py + b.y * ph, w: b.w * pw, h: b.h * ph}));
   const on = (b, m) => tips.some(t => t.x > b.x - m && t.x < b.x + b.w + m && t.y > b.y - m && t.y < b.y + b.h + m);
-  const hit = buttons.find(b => b.id === hover && on(b, size * .08)) || buttons.find(b => on(b, 0));
-  if (!hit) { hover = null; block = false; }
-  else if (hit.id !== hover) { hover = hit.id; since = now; fired = block; }
-  const part = hit ? Math.min((now - since) / 450, 1) : 0;
+  const cursor = tips[0];
+  const far = b => Math.hypot(cursor.x - b.x - b.w / 2, cursor.y - b.y - b.h / 2);
+  const hit = cursor && buttons.filter(b => on(b, size * .15)).sort((a, b) => far(a) - far(b))[0];
   for (const b of buttons) {
     box(b.x, b.y, b.w, b.h, page === 'bubbles' && b.label === '●' ? '#ff6b9a' : '#3a3d46');
-    if (b === hit && !fired) box(b.x, b.y + b.h * (1 - part), b.w, b.h * part, '#4c7dff');
+    if (b === hit) box(b.x, b.y, b.w, b.h, '#4c7dff');
     tile(b.label, b.x + b.w / 2, b.y + b.h / 2, b.h, b.w * .9);
   }
-  if (hit && (click || (part === 1 && !fired))) { fired = true; click = false; hit.act(); }
+  if (hit && click) { click = false; hit.act(); }
   if (click && !hit && !grab && page !== 'run') {
-    if (now - lastPinch < 500 && clicker === lastHand) { hidden = !hidden; lastPinch = 0; } else { lastPinch = now; lastHand = clicker; }
+    if (now - lastPinch < 500) { hidden = !hidden; lastPinch = 0; } else lastPinch = now;
   }
   click = false;
 
