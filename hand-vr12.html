@@ -52,6 +52,7 @@ const eye = document.createElement('canvas'), g = eye.getContext('2d');
 const LINKS = [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
 const win = {x: 0, y: 0, s: 1};
 let room = true, click = false;
+let anchor = null;
 let pinned = true, gap = 2, drawing = false, ink = '#5ef2ff';
 const view = {x: 0, y: 0, s: 1}, strokes = [];
 let faceOn = false, faceModel = null, faceLoading = false, faces = [], lines = [], faceAt = 0;
@@ -296,7 +297,7 @@ function frame() {
   let dx = 0, dy = 0;
   if (look && pinned) {
     const turn = Math.atan2(Math.sin(look.yaw - home.yaw), Math.cos(look.yaw - home.yaw));
-    dx = -turn * w * (wide && stereo ? .5 : .9); dy = (look.pitch - home.pitch) * w * (wide && stereo ? .5 : .9);
+    dx = Math.max(-w * .3, Math.min(w * .3, -turn * w * (wide && stereo ? .5 : .9))); dy = (look.pitch - home.pitch) * w * (wide && stereo ? .5 : .9);
   }
   const depth = 0;   // без сдвига курсор точно попадает в кнопки
   if (ui.width !== w || ui.height !== H) { ui.width = w; ui.height = H; }
@@ -368,13 +369,13 @@ function frame() {
   }
 
   const tips = [], pinches = [];
+  // Точка нажатия: кончик указательного. Во время щипка палец уходит вниз, поэтому запоминаем место до него
   function aim(p) {
-    if (page === 'draw') return {x: (p[4].x + p[8].x) / 2, y: (p[4].y + p[8].y) / 2};
-    const far_ = (v, max) => Math.max(0, Math.min(max, max / 2 + (v - max / 2) * 1.5));
-    return {x: far_(p[5].x, w), y: far_(p[5].y, H)};
+    const ratio = Math.hypot(p[4].x - p[8].x, p[4].y - p[8].y) / (Math.hypot(p[0].x - p[9].x, p[0].y - p[9].y) || 1);
+    if (ratio > .75 || !anchor || page === 'draw') anchor = {x: p[8].x, y: p[8].y};
+    return anchor;
   }
-  if (!hands.length) { shown = grab = null; pinched = false; }
-  for (const hand of hands) {
+    for (const hand of hands) {
     const goal = hand.points.map(l => ({x: ox + l.x * vw, y: oy + l.y * vh}));
     const palmNow = Math.hypot(goal[0].x - goal[9].x, goal[0].y - goal[9].y) || 1;
     // медленное движение сглаживается сильно, быстрое почти без задержки
@@ -391,7 +392,7 @@ function frame() {
       chain.forEach((n, i) => i ? g.lineTo(p[n].x, p[n].y) : g.moveTo(p[n].x, p[n].y));
       g.stroke();
     }
-    const c = tips[tips.length - 1];
+    const c = p[8];   // кольцо всегда на указательном пальце
     g.globalAlpha = 1;
     g.fillStyle = g.strokeStyle = '#ffd166'; g.lineWidth = 4;
     // кольцо сжимается по мере сближения пальцев
@@ -407,10 +408,10 @@ function frame() {
     const palm = d(0, 9) || 1, was = pinched;
     pinched = d(4, 8) / palm < (was ? .75 : .5);
     click = pinched && !was;
-    const m = aim(shown);
+    const m = shown[8], at = anchor || m;
     gap = d(4, 8) / palm;
-    const onBar = m.x > bar.x - size * .5 && m.x < bar.x + bar.w + size * .5 && Math.abs(m.y - bar.y - bar.h / 2) < size * .6;
-    const onCorner = Math.hypot(m.x - corner.x, m.y - corner.y) < size * .6;
+    const onBar = at.x > bar.x - size * .5 && at.x < bar.x + bar.w + size * .5 && Math.abs(at.y - bar.y - bar.h / 2) < size * .6;
+    const onCorner = Math.hypot(at.x - corner.x, at.y - corner.y) < size * .6;
     if (pinched && !was && !hidden && page !== 'draw' && (onBar || onCorner))
       grab = {...m, palm, s: win.s, startX: m.x, resize: onCorner};
     if (!pinched) grab = null;
