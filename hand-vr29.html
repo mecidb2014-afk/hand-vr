@@ -1,0 +1,1126 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Orbit OS</title>
+<style>
+html,body{margin:0;height:100%;background:#101a33;color:#eef3ff;font-family:system-ui,sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:none;touch-action:none}
+#hud{z-index:2;pointer-events:none}
+iframe{position:fixed;z-index:1;border:0;border-radius:10px;background:#000}
+#exit{display:none;position:fixed;z-index:3;top:8px;left:8px;width:44px;padding:.5rem 0;margin:0}
+#stage{position:fixed;inset:0;display:none}
+#stage.flip{transform:rotate(180deg)}
+#mic{display:none;position:fixed;z-index:3;top:8px;right:8px;width:auto;padding:.6rem 1rem;margin:0}
+#sound{display:none;position:fixed;z-index:3;bottom:24px;right:8px;width:auto;padding:.6rem 1rem;margin:0}
+#save{display:none;position:fixed;z-index:3;bottom:24px;right:8px;width:auto;padding:.6rem 1rem;margin:0}
+#flip{display:none;position:fixed;z-index:3;top:8px;left:60px;width:44px;padding:.5rem 0;margin:0}
+input{box-sizing:border-box;width:100%;padding:.9rem;border-radius:12px;border:2px solid #5ef2c2;font-size:16px}
+main{max-width:28rem;margin:auto;padding:2rem 1.25rem}
+h1{font-size:2.2rem;margin:0 0 1rem}
+li{margin:.5rem 0;line-height:1.5}
+button{width:100%;padding:1rem;margin-top:.75rem;border:2px solid #5ef2c2;border-radius:12px;font:600 1.1rem system-ui;background:#5ef2c2;color:#101a33}
+button.alt{background:none;color:#5ef2c2}
+#msg{color:#ffd166}
+</style>
+</head>
+<body>
+<main>
+<h1>Orbit OS</h1>
+<ul>
+<li>Двигайте рукой, чтобы навести кольцо на кнопку, и соедините большой и указательный пальцы.</li>
+<li>Чтобы двигать окно, сделайте щипок на полосе под ним и тяните.</li>
+<li>Двойной щипок в пустом месте прячет и возвращает окна.</li>
+<li>Поиск показывает статьи Википедии. «В Google» выходит из VR.</li>
+<li>Если у видео нет звука, коснитесь его на экране.</li>
+</ul>
+<input id="link" placeholder="Ссылка на видео YouTube (необязательно)">
+<input id="key" placeholder="Ключ YouTube API (для поиска видео)">
+<input id="gkey" type="password" placeholder="Ключ Gemini API (для помощника)">
+<button id="vr">Запустить в VR-очках</button>
+<button id="flat" class="alt">Запустить без очков</button>
+<button id="test" class="alt">Проверить видео</button>
+<div id="testbox"></div>
+<p id="msg" role="status"></p>
+</main>
+<div id="stage"><canvas id="screen"></canvas>
+<canvas id="hud"></canvas></div>
+<button id="sound">🔊 Включить звук</button>
+<button id="save">⬇️ Сохранить в Фото</button>
+<button id="mic">🎤 Сказать</button>
+<button id="flip" aria-label="Перевернуть экран">⟲</button>
+<button id="exit" aria-label="Выйти">✕</button>
+<video id="video" playsinline muted hidden></video>
+
+<script type="module">
+const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const $ = id => document.getElementById(id);
+const video = $('video'), screen_ = $('screen'), out = screen_.getContext('2d');
+const eye = document.createElement('canvas'), g = eye.getContext('2d');
+const LINKS = [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
+const win = {x: 0, y: 0, s: 1};
+let room = true, click = false;
+let pinned = true, gap = 2, drawing = false, ink = '#5ef2ff';
+const view = {x: 0, y: 0, s: 1}, strokes = [];
+let forVideo = false, list_ = null, note = '', first = 0;
+try { $('key').value = localStorage.getItem('ytkey') || ''; } catch {}
+let rec = null, voiceNote = '';
+function listen() {
+  const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Speech) { voiceNote = 'Голос не поддерживается, откройте в Safari'; return; }
+  rec?.abort();
+  manual = true; stopWake();
+  rec = new Speech();
+  rec.lang = english ? 'en-US' : 'ru-RU';
+  rec.interimResults = true;
+  rec.onresult = e => {
+    voiceNote = '';
+    query = [...e.results].map(r => r[0].transcript).join('').slice(0, 60);
+    if (e.results[e.results.length - 1].isFinal) useKeyboard();
+  };
+  rec.onerror = e => { voiceNote = 'Коснитесь кнопки «Сказать» на экране (' + e.error + ')'; };
+  const mine = rec;
+  rec.onend = () => { if (voiceNote === 'Говорите…') voiceNote = ''; if (rec === mine) { manual = false; setTimeout(startWake, 500); } };
+  voiceNote = 'Говорите…';
+  try { rec.start(); } catch { voiceNote = 'Коснитесь кнопки «Сказать» на экране'; }
+}
+$('mic').onclick = listen;
+// обычный плеер без камеры и наложений
+$('test').onclick = () => {
+  const id = $('link').value.match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{11})/)?.[1] || videos[0];
+  $('testbox').innerHTML = `<iframe style="position:static;width:100%;aspect-ratio:16/9;margin-top:1rem" allow="autoplay; encrypted-media; fullscreen" allowfullscreen referrerpolicy="strict-origin-when-cross-origin" src="https://www.youtube.com/embed/${id}?playsinline=1"></iframe><p><a style="color:#5ef2c2" href="https://www.youtube.com/watch?v=${id}">Открыть это видео на YouTube</a></p>`;
+};
+$('sound').onclick = () => { send('unMute'); send('setVolume', [100]); send('playVideo'); paused = false; };
+let calc = '', timerEnd = 0, timerLeft = 60000, forNote = false, weather = ['Загрузка…'], notes = [];
+try { const saved = JSON.parse(localStorage.getItem('notes')); if (Array.isArray(saved)) notes = saved; } catch {}
+const saveNotes = () => { try { localStorage.setItem('notes', JSON.stringify(notes)); } catch {} };
+function press_(k) {
+  if (k === 'C') calc = '';
+  else if (k === '=') {
+    // в строке только цифры и знаки с кнопок
+    try { const r = Function('return ' + calc.replace(/(^|[^\d.])0+(?=\d)/g, '$1'))(); calc = Number.isFinite(r) ? String(+r.toFixed(8)) : ''; }
+    catch { calc = ''; }
+  } else calc = (calc + k).slice(0, 24);
+}
+function loadWeather() {
+  weather = ['Определяю место…'];
+  navigator.geolocation.getCurrentPosition(async ({coords}) => {
+    try {
+      const res = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${coords.latitude.toFixed(2)}&longitude=${coords.longitude.toFixed(2)}&current=temperature_2m,apparent_temperature,wind_speed_10m`);
+      const c = (await res.json()).current;
+      weather = [`${Math.round(c.temperature_2m)} °C`, `Ощущается как ${Math.round(c.apparent_temperature)} °C`, `Ветер ${Math.round(c.wind_speed_10m)} км/ч`];
+    } catch { weather = ['Нет связи']; }
+  }, () => weather = ['Нет доступа к геолокации']);
+}
+function useKeyboard() {
+  if (page === 'ai') { assistant(query); return; }
+  if (forNote) { if (query.trim()) { notes = [query.trim(), ...notes].slice(0, 5); saveNotes(); } go('notes'); }
+  else forVideo ? findVideos() : search();
+}
+let shorts = false, shortsNote = '';
+async function loadShorts() {
+  go('shorts');
+  const key = $('key').value.trim();
+  if (!key) { shortsNote = 'Нужен ключ на стартовом экране'; return; }
+  shortsNote = 'Загружаю Shorts…';
+  try {
+    const res = await fetch(`https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoEmbeddable=true&videoDuration=short&safeSearch=strict&maxResults=25&q=%23shorts&key=${encodeURIComponent(key)}`);
+    const ids = (await res.json()).items.map(v => v.id.videoId);
+    if (page !== 'shorts') return;   // уже ушли на другой экран
+    if (!ids.length) { shortsNote = 'Ничего не найдено'; return; }
+    videos = ids; current = 0; list_ = null;
+    go('player'); shorts = true;
+  } catch { shortsNote = 'Ошибка: проверьте ключ и интернет'; }
+}
+let world = 0;
+const WORLDS = ['🌌\nКосмос', '🏝\nПляж', '🌲\nЛес', '🏔\nГоры', '🌃\nГород', '🐠\nОкеан'];
+const SKY = [['#030514','#2a1f57','#3a3a46'], ['#3f9ff0','#ffd7a1','#e8c47c'], ['#7cc4ff','#dff3e3','#3f7d3a'],
+  ['#2f5f9e','#cfe6ff','#e8eef8'], ['#070a20','#7a2a63','#1b1b2a'], ['#0a6aa8','#032c4a','#c9a96a']];
+let scene = [], built = -1, still = '';
+const rnd = n => { const v = Math.sin(n * 12.9898) * 43758.5453; return v - Math.floor(v); };
+function build() {
+  built = world; scene = [];
+  const face = (color, ...p) => scene.push({color, p});
+  const dot = (x, y, z, r, color, swim) => scene.push({color, r, swim, p: [[x, y, z]]});
+  // пирамида: дерево или гора; коробка: дом или ствол
+  const pyramid = (x, y, z, s, h, c1, c2) => {
+    const q = [[x - s, y, z - s], [x + s, y, z - s], [x + s, y, z + s], [x - s, y, z + s]], top = [x, y + h, z];
+    q.forEach((v, i) => face(i % 2 ? c1 : c2, v, q[(i + 1) % 4], top));
+  };
+  const box = (x, z, s, h, c1, c2, top) => {
+    const q = [[x - s, z - s], [x + s, z - s], [x + s, z + s], [x - s, z + s]];
+    q.forEach(([px, pz], i) => { const [nx, nz] = q[(i + 1) % 4]; face(i % 2 ? c1 : c2, [px, 0, pz], [nx, 0, nz], [nx, h, nz], [px, h, pz]); });
+    if (top) face(top, ...q.map(([px, pz]) => [px, h, pz]));
+  };
+  const around = (count, near, far, make) => {
+    for (let n = 0; n < count; n++) {
+      const a = n * 2.4 + rnd(n), d = near + rnd(n + 50) * (far - near);
+      make(Math.sin(a) * d, Math.cos(a) * d, n);
+    }
+  };
+  if (world === 0) {
+    for (let n = 0; n < 140; n++) {
+      const a = rnd(n) * 6.3, y = (rnd(n + 9) - .35) * 40;
+      dot(Math.sin(a) * 30, y, Math.cos(a) * 30, .08 + rnd(n + 3) * .1, '#fff');
+    }
+    dot(-7, 5, 16, 2.2, '#d98cff'); dot(10, 2, 12, .9, '#ff9f43');
+    around(12, 5, 14, (x, z, n) => { pyramid(x, 1 + rnd(n) * 3, z, .4, .6, '#8b8fa8', '#5d6078'); pyramid(x, 1 + rnd(n) * 3, z, .4, -.5, '#6d7088', '#45475a'); });
+  } else if (world === 1) {
+    dot(-8, 7, 22, 1.8, '#fff3a6');
+    face('#1e90c8', [-40, .02, 11], [40, .02, 11], [40, .02, 40], [-40, .02, 40]);
+    around(9, 4, 10, (x, z) => {
+      box(x, z, .12, 2.6, '#8a5a2b', '#6f4620');
+      for (let k = 0; k < 5; k++) {
+        const a = k * 1.256;
+        face(k % 2 ? '#2e8b47' : '#3aa457', [x, 2.6, z], [x + Math.sin(a - .35), 2.7, z + Math.cos(a - .35)], [x + Math.sin(a) * 1.7, 2.1, z + Math.cos(a) * 1.7], [x + Math.sin(a + .35), 2.7, z + Math.cos(a + .35)]);
+      }
+    });
+  } else if (world === 2) {
+    around(34, 4, 16, (x, z, n) => {
+      box(x, z, .14, .8, '#6b4a2b', '#55391f');
+      pyramid(x, .7, z, 1, 1.8 + rnd(n), '#2a7542', '#1f5c33');
+      pyramid(x, 1.6, z, .75, 1.6 + rnd(n), '#33874e', '#256b3c');
+    });
+  } else if (world === 3) {
+    around(11, 16, 26, (x, z, n) => {
+      const h = 6 + rnd(n) * 5;
+      pyramid(x, 0, z, 5, h, '#6a80a3', '#4c607f');
+      pyramid(x, h * .68, z, 1.62, h * .33, '#ffffff', '#dbe6f7');
+    });
+    around(14, 4, 11, (x, z) => pyramid(x, 0, z, .45, 1.5, '#37634a', '#284a37'));
+  } else if (world === 4) {
+    around(26, 7, 20, (x, z, n) => {
+      const h = 2 + rnd(n + 7) * 7;
+      box(x, z, 1, h, '#1c2347', '#131933', '#2c356b');
+      for (let y = .8; y < h - .4; y += 1.1)   // окна на стене, обращённой к вам
+        dot(x * .9, y, z * .9, .09, n % 2 ? '#ffd166' : '#5ef2ff');
+    });
+  } else {
+    around(16, 3, 11, (x, z, n) => pyramid(x, 0, z, .3 + rnd(n) * .4, .8 + rnd(n + 2) * 1.6, ['#ff6b9a', '#ff9f43', '#3aa457'][n % 3], ['#c94f78', '#cc7a2d', '#2a7a40'][n % 3]));
+    around(18, 3, 9, (x, z, n) => dot(x, .6 + rnd(n) * 3, z, .18, ['#ff9f43', '#ffd166', '#ff6b9a'][n % 3], n + 1));
+    around(30, 2, 10, (x, z, n) => dot(x, rnd(n) * 4, z, .04, '#ffffff77'));
+  }
+}
+function drawWorld(c, x0, w, H, turn, tilt, eyeShift) {
+  if (built !== world) build();
+  const f = w * .6, ct = Math.cos(turn), st = Math.sin(turn), cp = Math.cos(tilt), sp = Math.sin(tilt);
+  const horizon = H / 2 + f * Math.tan(tilt);
+  const sky = c.createLinearGradient(0, horizon - H, 0, horizon);
+  sky.addColorStop(0, SKY[world][0]); sky.addColorStop(1, SKY[world][1]);
+  c.fillStyle = sky; c.fillRect(x0, 0, w, H);
+  if (world) { c.fillStyle = SKY[world][2]; c.fillRect(x0, Math.max(0, horizon), w, Math.max(0, H - horizon)); }
+  const t = performance.now() / 1000;
+  // перенос точки мира в систему камеры глаза (высота глаз 1,6 м)
+  const view_ = ([x, y, z]) => {
+    const cx = x * ct - z * st - eyeShift, cz = x * st + z * ct, cy = y - 1.6 - camY;
+    return [cx, cy * cp - cz * sp, cy * sp + cz * cp];
+  };
+  const put = (q, color, r) => {
+    c.fillStyle = color; c.beginPath();
+    if (r) c.arc(x0 + w / 2 + f * q[0][0] / q[0][2], H / 2 - f * q[0][1] / q[0][2], Math.max(1, f * r / q[0][2]), 0, 7);
+    else q.forEach(([x, y, z], i) => c[i ? 'lineTo' : 'moveTo'](x0 + w / 2 + f * x / z, H / 2 - f * y / z));
+    c.fill();
+  };
+  // клетки на земле дают ощущение глубины
+  const slide = travel % 4;
+  for (let i = -7; i < 7; i++) for (let k = -7; k < 7; k++) if ((i + k) & 1) {
+    const q = [[i, k], [i + 1, k], [i + 1, k + 1], [i, k + 1]].map(([a, b]) => view_([a * 2 - steer - camX % 4, 0, b * 2 - slide - camZ % 4]));
+    if (q.every(p => p[2] > .3)) put(q, '#00000022');
+  }
+  const list = [];
+  // убегающие обезьянки из шаров: тело, голова, глаза
+  const extra = page !== 'tag' ? [] : game.things.flatMap(m => {
+    const d = Math.hypot(m.x - camX, m.z - camZ) || 1, nx = (camX - m.x) / d, nz = (camZ - m.z) / d;
+    const ball = (x, y, z, r, color) => ({color, r, p: [[x, y, z]]});
+    return [ball(m.x, .7, m.z, .55, m.color), ball(m.x, 1.5, m.z, .36, m.color),
+      ball(m.x + nx * .36 + nz * .13, 1.57, m.z + nz * .36 - nx * .13, .07, '#101a33'),
+      ball(m.x + nx * .36 - nz * .13, 1.57, m.z + nz * .36 + nx * .13, .07, '#101a33')];
+  });
+  for (const o of [...scene, ...extra]) {
+    let p = o.p;
+    if (o.swim) p = [[p[0][0] + Math.sin(t * .5 + o.swim) * 1.5, p[0][1] + Math.sin(t + o.swim) * .2, p[0][2]]];
+    if (page === 'fly') {   // предметы позади переносятся вперёд, карта бесконечная
+      const z = p.reduce((a, v) => a + v[2], 0) / p.length;
+      const move = ((z - travel + 8) % 40 + 40) % 40 - 8 - z;
+      p = p.map(([x, y, z_]) => [x - steer, y, z_ + move]);
+    }
+    const q = p.map(([x, y, z]) => view_([x - camX, y, z - camZ]));
+    if (q.every(v => v[2] > .3)) list.push({q, o, d: q.reduce((a, v) => a + v[0] * v[0] + v[2] * v[2], 0) / q.length});
+  }
+  list.sort((a, b) => b.d - a.d);   // сначала дальние
+  for (const {q, o} of list) put(q, o.color, o.r);
+}
+let audio = null, game = {}, travel = 0, steer = 0, camX = 0, camZ = 0, camY = 0;
+const isGame = () => page === 'meteor' || page === 'catcher' || page === 'fly' || page === 'tag';
+function beep(from, to, time = .15, type = 'square') {
+  if (!audio) return;
+  const o = audio.createOscillator(), g_ = audio.createGain(), t = audio.currentTime;
+  o.type = type;
+  o.frequency.setValueAtTime(from, t); o.frequency.exponentialRampToValueAtTime(to, t + time);
+  g_.gain.setValueAtTime(.2, t); g_.gain.exponentialRampToValueAtTime(.001, t + time);
+  o.connect(g_).connect(audio.destination); o.start(t); o.stop(t + time);
+}
+const newThing = (z = 12) => ({x: (Math.random() - .5) * 5, y: (Math.random() - .5) * 3, z: z + Math.random() * 4, spin: Math.random() * 6});
+const star = z => ({x: (Math.random() - .5) * 6, y: -.3, z, spin: 0, good: Math.random() < .6});
+const runner = n => ({x: Math.sin(n * 2.1 + Math.random()) * 9, z: Math.cos(n * 2.1 + Math.random()) * 9, color: ['#ff6b9a', '#5ef2c2', '#ffd166', '#8ab4ff'][n % 4]});
+function swing(all) {
+  if (game.time <= 0) return;
+  const now_ = all.map(p => ({x: p[9].x, y: p[9].y}));
+  for (const h of now_) {
+    const old = (game.prev || []).filter(o => Math.hypot(o.x - h.x, o.y - h.y) < .3)
+      .sort((a, b) => Math.hypot(a.x - h.x, a.y - h.y) - Math.hypot(b.x - h.x, b.y - h.y))[0];
+    const down = old ? h.y - old.y : 0;
+    if (down > .012) game.speed = Math.min(10, game.speed + down * 16);   // оттолкнулись рукой
+    if (down > .07 && camY === 0) { game.vy = Math.min(6, down * 40); beep(250, 600, .15, 'sine'); }   // резкий толчок: прыжок
+    else if (down > .07 && game.vy > 0) game.vy = Math.min(6.5, game.vy + down * 10);   // вторая рука добавляет высоту
+  }
+  game.prev = now_;
+}
+function newGame() {
+  travel = steer = camX = camZ = camY = 0;
+  if (page === 'tag') { game = {score: 0, time: 90, speed: 0, vy: 0, prev: null, heading: 0, hand: null, lives: 1, things: [0,1,2,3].map(runner)}; return; }
+  if (page === 'fly') { game = {score: 0, lives: 3, level: 1, things: [star(10), star(15), star(20), star(25)]}; return; } game = {score: 0, lives: 3, things: page === 'meteor' ? [newThing(8), newThing(11), newThing(14)] : [newThing(8)]}; }
+function cube(c, t, cx, cy, f, color) {
+  const a = t.spin, b = t.spin * .7, s_ = .42;
+  const v = [...Array(8)].map((_, n) => {
+    let x = n & 1 ? s_ : -s_, y = n & 2 ? s_ : -s_, z = n & 4 ? s_ : -s_;
+    [x, z] = [x * Math.cos(a) - z * Math.sin(a), x * Math.sin(a) + z * Math.cos(a)];
+    [y, z] = [y * Math.cos(b) - z * Math.sin(b), y * Math.sin(b) + z * Math.cos(b)];
+    return {x: cx + f * (t.x + x) / (t.z + z), y: cy + f * (t.y + y) / (t.z + z), z: t.z + z};
+  });
+  [[0,1,3,2],[4,5,7,6],[0,1,5,4],[2,3,7,6],[0,2,6,4],[1,3,7,5]]
+    .map((q, n) => ({q, n, d: q.reduce((sum, k) => sum + v[k].z, 0)}))
+    .sort((p, q) => q.d - p.d)
+    .forEach(({q, n}) => {
+      c.beginPath(); q.forEach((k, i) => c[i ? 'lineTo' : 'moveTo'](v[k].x, v[k].y)); c.closePath();
+      c.fillStyle = color; c.fill();
+      c.fillStyle = `rgba(0,0,0,${n * .09})`; c.fill();
+    });
+}
+let photos = [], shown_ = 0, from_ = 0, shootAt = 0, flash = 0;
+try { const saved = JSON.parse(localStorage.getItem('photos')); if (Array.isArray(saved)) photos = saved; } catch {}
+const cache = new Map();
+const image = src => { if (!cache.has(src)) { const i = new Image(); i.src = src; cache.set(src, i); } return cache.get(src); };
+function storePhotos() {
+  // если память заполнена, убираем самые старые снимки
+  while (photos.length) {
+    try { localStorage.setItem('photos', JSON.stringify(photos)); return; } catch { photos.pop(); }
+  }
+  try { localStorage.removeItem('photos'); } catch {}
+}
+function snap() {
+  const c = document.createElement('canvas');
+  c.width = video.videoWidth; c.height = video.videoHeight;
+  c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);   // только камера, без меню и рук-скелета
+  photos.unshift(c.toDataURL('image/jpeg', .85));
+  photos.length = Math.min(photos.length, 24);
+  storePhotos(); flash = performance.now(); beep(1200, 500, .1);
+}
+$('save').onclick = async () => {
+  const blob = await (await fetch(photos[shown_])).blob();
+  const file = new File([blob], `photo-${Date.now()}.jpg`, {type: 'image/jpeg'});
+  if (navigator.canShare?.({files: [file]})) navigator.share({files: [file]}).catch(() => {});
+  else { const a = document.createElement('a'); a.href = photos[shown_]; a.download = file.name; a.click(); }
+};
+let said = 'Я Джарвис. Скажите «Джарвис» и ваш вопрос.';
+function say(textToSay) {
+  said = textToSay;
+  if (!window.speechSynthesis) return;
+  speechSynthesis.cancel();
+  const u_ = new SpeechSynthesisUtterance(textToSay);
+  u_.lang = 'ru-RU';
+  speechSynthesis.speak(u_);
+}
+try { $('gkey').value = localStorage.getItem('gemkey') || ''; } catch {}
+const talk = [];   // последние реплики, чтобы ИИ помнил разговор
+async function askGemini(phrase, key) {
+  say('Думаю…');
+  talk.push({role: 'user', parts: [{text: phrase}]});
+  let status = 0;
+  for (const model of ['gemini-3.8-flash', 'gemini-3.5-flash-lite']) {   // вторая модель на случай перегрузки
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: 'POST', headers: {'Content-Type': 'application/json', 'x-goog-api-key': key},
+        body: JSON.stringify({systemInstruction: {parts: [{text: 'Тебя зовут Джарвис, ты голосовой помощник в VR. Отвечай по-русски, коротко: до трёх предложений, без разметки. Если не уверен, скажи об этом.'}]}, contents: talk})
+      });
+      status = res.status;
+      const data = await res.json();
+      const answer = data.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('').trim();
+      if (answer) {
+        talk.push({role: 'model', parts: [{text: answer}]});
+        talk.splice(0, Math.max(0, talk.length - 12));
+        say(answer);
+        return;
+      }
+    } catch { status = 0; }
+  }
+  talk.pop();
+  say(status === 429 ? 'Лимит запросов закончился, попробуйте позже.' : status === 400 || status === 403 ? 'Ключ Gemini не подошёл.' : 'Gemini сейчас не отвечает. Ошибка ' + status);
+}
+async function assistant(phrase) {
+  const gemKey = $('gkey').value.trim();
+  if (gemKey) try { localStorage.setItem('gemkey', gemKey); } catch {}
+  const t = phrase.toLowerCase().trim();
+  const has = (...words) => words.some(word => t.includes(word));
+  const command = /^(открой|запусти|включи|покажи)/.test(t) || t.split(' ').length <= 2;
+  const open = (name, words) => { say('Открываю ' + words); go(name); };
+  const math = t.replace(/сколько будет|плюс|минус|умножить на|разделить на|х|×|÷/g,
+    m => ({'плюс': '+', 'минус': '-', 'умножить на': '*', 'разделить на': '/', 'х': '*', '×': '*', '÷': '/'}[m] || '')).replace(/[\s?]/g, '').replace(/,/g, '.');
+  if (/^\d+(\.\d+)?([-+*/]\d+(\.\d+)?)+$/.test(math)) {
+    calc = math; press_('=');
+    say(calc ? 'Получается ' + calc : 'Не получилось посчитать');
+  } else if (has('который час', 'сколько времени')) say('Сейчас ' + new Date().toLocaleTimeString('ru', {hour: '2-digit', minute: '2-digit'}));
+  else if (has('какое число', 'какой день', 'сегодня дата')) say('Сегодня ' + new Date().toLocaleDateString('ru', {weekday: 'long', day: 'numeric', month: 'long'}));
+  else if (command && has('ютуб', 'youtube')) open('youtube', 'Ютуб');
+  else if (command && has('галере')) open('gallery', 'галерею');
+  else if (command && has('камер', 'фото')) open('camera', 'камеру');
+  else if (command && has('игр')) open('games', 'игры');
+  else if (command && has('погод')) open('weather', 'погоду');
+  else if (command && has('рисова')) open('draw', 'рисование');
+  else if (command && has('меню', 'домой')) open('menu', 'меню');
+  else if (has('привет')) say('Привет! Чем помочь?');
+  else if (has('как дела')) say('Всё хорошо, спасибо. А у вас?');
+  else if (has('что ты умеешь', 'помощь')) say('Скажу время и дату, посчитаю, открою приложения и найду статью в Википедии.');
+  else if (has('шутк', 'анекдот')) say(['Почему программист путает Новый год и Хэллоуин? Потому что 31 октября в восьмеричной записи равно 25 декабря.', 'Что сказал ноль восьмёрке? Классный ремень.'][Math.floor(Math.random() * 2)]);
+  else if (gemKey) await askGemini(phrase, gemKey);
+  else {
+    const topic = t.replace(/^(что такое|кто такой|кто такая|расскажи про|расскажи о|найди)\s+/, '').replace(/\?/g, '');
+    say('Ищу…');
+    try {
+      const res = await fetch(`https://ru.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(topic)}&gsrlimit=1&prop=extracts&exintro&explaintext&exsentences=2&format=json&origin=*`);
+      const found = Object.values((await res.json()).query?.pages || {})[0];
+      say(found?.extract || 'Я не нашёл ответа. Спросите по-другому.');
+    } catch { say('Нет связи с интернетом.'); }
+  }
+}
+// постоянное прослушивание имени, пока приложение открыто
+let ear = null, wakeOn = true, awake = false, armed = 0, manual = false;
+function startWake() {
+  const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Speech || ear || manual || !awake || !wakeOn || page === 'player') return;
+  const r = new Speech();
+  r.lang = 'ru-RU'; r.continuous = true; r.interimResults = false;
+  r.onresult = e => {
+    if (window.speechSynthesis?.speaking) return;   // чтобы не слышать самого себя
+    const heard = e.results[e.results.length - 1][0].transcript.trim();
+    const call = heard.match(/(?:джарвис|жарвис|jarvis)[\s,.!?:—-]*(.*)/i);
+    if (call && !call[1]) { armed = performance.now() + 7000; say('Слушаю'); return; }
+    const phrase = call ? call[1] : performance.now() < armed ? heard : '';
+    if (!phrase) return;
+    armed = 0;
+    if (page === 'menu') go('ai');   // игру и другие окна не закрываем, отвечаем голосом
+    assistant(phrase);
+  };
+  r.onerror = e => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') awake = false; };
+  r.onend = () => { if (ear === r) ear = null; setTimeout(startWake, 800); };
+  ear = r;
+  try { r.start(); } catch { ear = null; }
+}
+function stopWake() { const r = ear; ear = null; r?.abort(); }
+const picture = id => { const i = new Image(); i.src = `https://i.ytimg.com/vi/${id}/mqdefault.jpg`; return i; };
+const card = (id, title) => ({id, title, img: picture(id)});
+
+async function findVideos(windy) {
+  if (windy !== true && !query.trim()) return;
+  const key = $('key').value.trim();
+  page = 'youtube'; first = 0;
+  if (!key) { note = 'Для поиска нужен ключ на стартовом экране'; return; }
+  try { localStorage.setItem('ytkey', key); } catch {}
+  list_ = []; note = 'Ищу…';
+  try {
+    // для Windy31: только ролики его канала, выложенные до 2018 года
+    const filter = windy === true ? 'channelId=UCZUrS0zDszsXI_5ir_tI3cg&order=date&publishedBefore=2018-01-01T00:00:00Z' : 'q=' + encodeURIComponent(query);
+    const res = await fetch(`https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoEmbeddable=true&safeSearch=strict&maxResults=18&${filter}&key=${encodeURIComponent(key)}`);
+    const data = await res.json();
+    if (data.error) throw new Error(data.error.message);
+    const clean = t => t.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+    list_ = data.items.map(v => card(v.id.videoId, clean(v.snippet.title)));
+    videos = list_.map(v => v.id);
+    note = list_.length ? '' : 'Ничего не найдено';
+  } catch (e) { note = 'Ошибка поиска: проверьте ключ и интернет'; }
+}
+let faceOn = false, faceModel = null, faceLoading = false, faces = [], lines = [], faceAt = 0;
+let wide = false, seenAt = 0, every = 40;
+let hidden = false, lastPinch = 0;
+let drawn = 0, clock = '', clockAt = -1e9, run;   // room: видеть настоящую комнату
+let detected = 0, shown = null, grab = null, pinched = false;
+let tracker, stream, running = false, stereo = true, lastTime = -1, hands = [];
+let look = null, home = null, frames = [], layout = '';
+const ui = document.createElement('canvas'), hud = $('hud'), top_ = hud.getContext('2d');
+let videos = ['M7lc1UVf-VE','aqz-KE-bpKQ','jNQXAC9IVRw'], current = 0, paused = false;
+let page = 'menu', hover = null, since = 0, fired = false, block = false;
+let query = '', english = false, results = null, result = 0;
+let bubbles = [], score = 0, board = Array(9).fill('');
+
+addEventListener('deviceorientation', e => {
+  if (e.alpha === null) return;
+  const r = Math.PI / 180, a = e.alpha * r, b = e.beta * r, c = e.gamma * r;
+  const x = -(Math.cos(a) * Math.sin(c) + Math.sin(a) * Math.sin(b) * Math.cos(c));
+  const y = -(Math.sin(a) * Math.sin(c) - Math.cos(a) * Math.sin(b) * Math.cos(c));
+  const z = -Math.cos(b) * Math.cos(c);
+  look = {yaw: Math.atan2(x, y), pitch: Math.asin(Math.max(-1, Math.min(1, z)))};
+});
+
+// когда левое видео запустили касанием, правое (без звука) догоняет его
+addEventListener('message', e => {
+  if (frames.length < 2 || e.source !== frames[0].contentWindow) return;
+  let info; try { info = JSON.parse(e.data).info; } catch { return; }
+  if (info?.playerState === undefined) return;
+  const right = (func, args = []) => frames[1].contentWindow.postMessage(JSON.stringify({event: 'command', func, args}), '*');
+  if (info.playerState === 1) { if (info.currentTime !== undefined) right('seekTo', [info.currentTime, true]); right('playVideo'); }
+  if (info.playerState === 2) right('pauseVideo');
+});
+const send = (func, args = []) => frames.forEach((f, i) => {
+  if (func === 'unMute' && i) return;
+  f.contentWindow.postMessage(JSON.stringify({event: 'command', func, args}), '*');
+});
+function closeVideo() { send('pauseVideo'); frames.forEach(f => f.style.display = 'none'); }
+function removeVideo() { frames.forEach(f => f.remove()); frames = []; }
+function openVideo() {
+  paused = false;
+  if (frames.length === (stereo ? 2 : 1)) {
+    frames.forEach(f => f.style.display = '');
+    send('loadVideoById', [videos[current]]);
+    return;
+  }
+  removeVideo();
+  for (let i = 0; i < (stereo ? 2 : 1); i++) {
+    const f = document.createElement('iframe');
+    f.allow = 'autoplay; encrypted-media';
+    f.referrerPolicy = 'strict-origin-when-cross-origin';
+    f.src = `https://www.youtube.com/embed/${videos[current]}?autoplay=1&mute=1&playsinline=1&enablejsapi=1`;
+    f.onload = () => f.contentWindow.postMessage('{"event":"listening","id":1}', '*');
+    $('stage').append(f); frames.push(f);
+  }
+}
+function placeVideo(eyeWidth, px, py, pw, ph, depth) {
+  const ratio = shorts ? 9 / 16 : 16 / 9;
+  const width = Math.min(pw * .94, ph * .74 * ratio), height = width / ratio;
+  frames.forEach((f, i) => {
+    const x = px + (pw - width) / 2 + (stereo ? (i ? -depth : depth) : 0);
+    Object.assign(f.style, {width: width + 'px', height: height + 'px', left: i * eyeWidth + x + 'px', top: py + ph * .03 + 'px',
+      clipPath: `inset(0 ${Math.max(0, x + width - eyeWidth)}px 0 ${Math.max(0, -x)}px)`});
+  });
+}
+function go(name) {
+  if (name === 'player') stopWake(); else setTimeout(startWake, 300);
+  shootAt = 0;
+  if (name === 'gallery') from_ = 0;
+  shorts = false;
+  voiceNote = ''; rec?.abort();
+  closeVideo(); page = name; block = true;
+  if (name === 'youtube' && !list_) list_ = videos.map((id, i) => card(id, 'Видео ' + (i + 1)));
+  if (name === 'player') openVideo();
+  travel = steer = camX = camZ = camY = 0;
+  tracker?.setOptions?.({numHands: name === 'tag' ? 2 : 1});
+  if (name === 'tag') { world = 2; newGame(); beep(300, 900, .3, 'triangle'); }
+  if (name === 'weather' || name === 'portal') loadWeather();
+  if (name === 'fly') { newGame(); beep(200, 800, .4, 'triangle'); }
+  if (name === 'meteor' || name === 'catcher') { newGame(); beep(300, 900, .3, 'triangle'); }
+  if (name === 'run') run = {y: 0, v: 0, x: 1.1, tall: .14, score: 0, over: false};
+  if (name === 'bubbles') { score = 0; bubbles = [0,1,2,3].map(bubble); }
+  if (name === 'xo') board = Array(9).fill('');
+}
+const bubble = () => ({x: .05 + Math.random() * .75, y: .2 + Math.random() * .6});
+
+async function search() {
+  if (!query.trim()) return;
+  page = 'results'; block = true; results = null; result = 0;
+  try {
+    const host = english ? 'en' : 'ru';
+    const res = await fetch(`https://${host}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(query)}&gsrlimit=3&prop=extracts&exintro&explaintext&exlimit=3&format=json&origin=*`);
+    const data = await res.json();
+    results = Object.values(data.query?.pages || {}).sort((a, b) => a.index - b.index);
+  } catch { results = [{title: 'Нет связи', extract: 'Проверьте интернет и повторите поиск.'}]; }
+}
+
+const winner = b => ['012','345','678','036','147','258','048','246']
+  .map(l => [...l].map(i => b[i])).find(l => l[0] && l[0] === l[1] && l[1] === l[2])?.[0];
+function move(i) {
+  if (board[i] || winner(board)) return;
+  board[i] = 'X';
+  const free = board.flatMap((v, n) => v ? [] : [n]);
+  if (winner(board) || !free.length) return;
+  // компьютер: выиграть, помешать, центр, случайно
+  const best = m => free.find(n => winner(board.map((v, k) => k === n ? m : v)));
+  board[best('O') ?? best('X') ?? (board[4] ? free[Math.floor(Math.random() * free.length)] : 4)] = 'O';
+}
+
+// Кнопки текущего окна. Координаты: доли окна [x, y, ширина, высота]
+function items() {
+  const list = [], add = (id, label, x, y, w, h, act) => list.push({id, label, x, y, w, h, act});
+  const row = (defs, y, h) => defs.forEach(([label, act], i) =>
+    add(label + y, label, i / defs.length + .005, y, 1 / defs.length - .01, h, act));
+  const FOLDERS = {
+    menu: [['🎮\nИгры','games'], ['📺\nВидео','media'], ['🧰\nИнструменты','tools'], ['🔍\nПоиск','portal'], ['🎨\nРисовать','draw'], ['🤖\nДжарвис','ai'], ['📷\nКамера','camera'], ['🖼\nГалерея','gallery'], ['⚙️\nНастройки','settings']],
+    games: [['🐒\nДогонялки','tag'], ['🚀\nПолёт','fly'], ['☄️\nМетеоры','meteor'], ['🥎\nЛовец','catcher'], ['🧱\nПаркур','run'], ['🫧\nПузыри','bubbles'], ['❌\nКрестики','xo']],
+    media: [['▶️\nYouTube','youtube'], ['📱\nShorts','shorts']],
+    tools: [['🧮\nСчёт','calc'], ['⏱\nТаймер','timer'], ['⛅\nПогода','weather'], ['📝\nЗаметки','notes']]};
+  if (performance.now() - clockAt > 10000) {
+    clockAt = performance.now();
+    clock = new Date().toLocaleTimeString('ru', {hour: '2-digit', minute: '2-digit'});
+  }
+  if (FOLDERS[page]) {
+    const items_ = FOLDERS[page], cols = items_.length > 8 ? 5 : items_.length > 6 ? 4 : items_.length > 3 ? 3 : items_.length;
+    items_.forEach(([label, p], i) => add(p, label, .005 + i % cols / cols, .16 + Math.floor(i / cols) * .41, 1 / cols - .01, .38,
+      () => { forVideo = forNote = false; p === 'shorts' ? loadShorts() : go(p); }));
+    return list;
+  }
+  add('homebtn', '🏠 Домой', .03, 1.1, .45, .17, () => go('menu'));
+  add('hide', '— Свернуть', .52, 1.1, .45, .17, () => hidden = true);
+  if (isGame()) { add('again', '↻ Заново', .25, 0, .5, .14, newGame); return list; }
+  if (page === 'draw') {
+    [['🔵','#5ef2ff'],['🔴','#ff5a6e'],['🟢','#6dff8b'],['🟡','#ffd166']].forEach(([label, color], i) =>
+      add(color, label, i * .14, 0, .13, .15, () => ink = color));
+    add('undo', '↩️', .58, 0, .19, .15, () => strokes.pop());
+    add('clear', '🗑', .79, 0, .19, .15, () => strokes.length = 0);
+    return list;
+  }
+  if (page === 'calc') {
+    ['789÷', '456×', '123-', 'C0.+'].forEach((keys, r) => [...keys].forEach((k, i) =>
+      add('k' + k, k, i * .2 + .005, .18 + r * .21, .19, .19, () => press_({'÷': '/', '×': '*'}[k] || k))));
+    add('eq', '=', .805, .18, .19, .82, () => press_('='));
+    return list;
+  }
+  if (page === 'timer') {
+    row([['+1 мин', () => { if (timerEnd) timerEnd += 60000; else timerLeft += 60000; }],
+      [timerEnd ? 'Стоп' : 'Старт', () => {
+        if (timerEnd) { timerLeft = Math.max(0, timerEnd - Date.now()); timerEnd = 0; }
+        else if (timerLeft) timerEnd = Date.now() + timerLeft;
+      }],
+      ['Сброс', () => { timerEnd = 0; timerLeft = 60000; }]], .65, .25);
+    return list;
+  }
+  if (page === 'weather') { row([['Обновить', loadWeather]], .7, .2); return list; }
+  if (page === 'notes') {
+    row([['➕ Новая', () => { forNote = true; forVideo = false; query = ''; go('search'); }],
+      ['Удалить верхнюю', () => { notes.shift(); saveNotes(); }]], .8, .18);
+    return list;
+  }
+  if (page === 'worlds') {
+    WORLDS.forEach((label, n) => add('w' + n, label, .01 + n % 3 * .333, .14 + Math.floor(n / 3) * .33, .313, .3,
+      () => { world = n; room = false; }));
+    row([['🛋 Моя комната', () => room = true]], .82, .16);
+    return list;
+  }
+  if (page === 'portal') {
+    const type = () => { forVideo = forNote = false; query = ''; go('search'); };
+    add('field', '🔍  Введите запрос', .01, .13, .82, .18, type);
+    add('voice', '🎤', .845, .13, .145, .18, () => { type(); listen(); });
+    row([['⌨️ Печатать', type], ['🌐 В Google', () => { location.href = 'https://www.google.com/?safe=active'; }],
+      ['▶️ Видео', () => go('youtube')]], .35, .15);
+    add('sky', '⛅ ' + weather[0], .01, .54, .485, .2, () => go('weather'));
+    add('time', '🕒 ' + clock, .505, .54, .485, .2, () => go('timer'));
+    row(['Космос', 'Динозавры', 'Океан', 'Роботы'].map(topic =>
+      [topic, () => { forVideo = forNote = false; query = topic; english = false; search(); }]), .79, .18);
+    return list;
+  }
+  if (page === 'camera') {
+    row([['📸 Снимок', snap], ['⏱ Через 3 с', () => shootAt = performance.now() + 3000], ['🖼 Галерея', () => go('gallery')]], .82, .17);
+    return list;
+  }
+  if (page === 'gallery') {
+    photos.slice(from_, from_ + 6).forEach((src, i) => {
+      add('p' + (from_ + i), '', .01 + i % 3 * .333, .16 + Math.floor(i / 3) * .33, .313, .3, () => { shown_ = from_ + i; go('photo'); });
+      list[list.length - 1].img = image(src);
+    });
+    row([['📷 Камера', () => go('camera')], ['Ещё ▶', () => from_ = from_ + 6 < photos.length ? from_ + 6 : 0]], .84, .15);
+    return list;
+  }
+  if (page === 'photo') {
+    row([['← Галерея', () => go('gallery')], ['Следующее', () => shown_ = (shown_ + 1) % (photos.length || 1)],
+      ['🗑 Удалить', () => { photos.splice(shown_, 1); storePhotos(); go('gallery'); }]], .83, .16);
+    return list;
+  }
+  if (page === 'ai') {
+    row([['🎤 Говорить', () => { english = false; listen(); }], ['Повторить', () => say(said)], ['Тише', () => window.speechSynthesis?.cancel()],
+      [wakeOn ? 'Имя: вкл' : 'Имя: выкл', () => { wakeOn = !wakeOn; if (wakeOn) { awake = true; startWake(); } else stopWake(); }]], .8, .18);
+    return list;
+  }
+  if (page === 'settings') {
+    row([['Ближе', () => win.s = Math.min(1.3, win.s + .1)], ['Дальше', () => win.s = Math.max(.5, win.s - .1)],
+      ['Центр', () => { home = look && {...look}; Object.assign(win, {x: 0, y: 0, s: 1}); }],
+      [pinned ? 'Окно: на месте' : 'Окно: за головой', () => { pinned = !pinned; home = look && {...look}; }]], .22, .27);
+    row([['🌍 Миры', () => go('worlds')], ['Перевернуть', flip],
+      [faceOn ? 'Лицо: вкл' : 'Лицо: выкл', () => { faceOn = !faceOn; faces = []; if (faceOn) loadFace(); }]], .58, .27);
+    return list;
+  }
+  if (page === 'search') {
+    (english ? ['qwertyuiop','asdfghjkl','zxcvbnm'] : ['йцукенгшщзх','фывапролджэ','ячсмитьбюъё'])
+      .forEach((keys, r) => [...keys].forEach((k, i) =>
+        add(k, k, i / keys.length, .2 + r * .19, 1 / keys.length - .008, .17, () => query = (query + k).slice(0, 40))));
+    row([['Меню', () => go('menu')], [english ? 'RU' : 'EN', () => { english = !english; block = true; }],
+      ['Пробел', () => query += ' '], ['Стереть', () => query = query.slice(0, -1)], ['🎤', listen], [forNote ? 'Сохранить' : 'Найти', useKeyboard]], .8, .17);
+  } else if (page === 'results') {
+    row([['Назад', () => go('search')], ['Дальше', () => result = (result + 1) % (results?.length || 1)],
+      ['В Google', () => { location.href = 'https://www.google.com/search?safe=active&q=' + encodeURIComponent(query); }],
+      ['Меню', () => go('menu')]], .84, .15);
+  } else if (page === 'youtube') {
+    (list_ || []).slice(first, first + 6).forEach((v, i) => {
+      add('v' + v.id, v.title, .01 + i % 3 * .33, .14 + Math.floor(i / 3) * .34, .32, .32,
+        () => { if (!videos.includes(v.id)) videos.push(v.id); current = videos.indexOf(v.id); go('player'); });
+      list[list.length - 1].img = v.img;
+    });
+    row([['🔍 Найти видео', () => { forVideo = true; forNote = false; query = ''; go('search'); }],
+      ['⭐ Windy31', () => findVideos(true)],
+      ['Ещё ▶', () => first = first + 6 < (list_?.length || 0) ? first + 6 : 0]], .84, .15);
+  } else if (page === 'player') {
+    // щипок по самому видео: пауза и продолжение
+    add('screen', '', .03, .02, .94, .74, () => { paused = !paused; send(paused ? 'pauseVideo' : 'playVideo'); });
+    list[list.length - 1].clear = true;
+    if (shorts) row([['← Меню', () => go('menu')],
+      ['⬆ Дальше', () => { current = (current + 1) % videos.length; openVideo(); }],
+      ['▶ В YouTube', () => { location.href = 'https://www.youtube.com/shorts/' + videos[current]; }],
+      ['🔊 Звук', () => { send('unMute'); send('playVideo'); paused = false; }]], .82, .16);
+    else row([['← Все видео', () => go('youtube')], ['▶ В YouTube', () => { location.href = 'https://www.youtube.com/watch?v=' + videos[current]; }], ['🔊 Звук', () => { send('unMute'); send('playVideo'); paused = false; }]], .82, .16);
+  } else {
+    if (page === 'run') { /* управление щипком */ }
+    else if (page === 'bubbles') bubbles.forEach((p, i) =>
+      add('b' + i + p.x, '●', p.x, p.y, .14, .18, () => { score++; bubbles[i] = bubble(); beep(600, 1400, .1, 'sine'); }));
+    else if (page === 'xo') board.forEach((v, i) =>
+      add('c' + i, v, .26 + i % 3 * .165, .14 + Math.floor(i / 3) * .23, .15, .21, () => move(i)));
+    row([['Заново', () => go(page)], ['Меню', () => go('menu')]], .85, .14);
+  }
+  return list;
+}
+
+async function loadFace() {
+  if (faceModel || faceLoading) return;
+  faceLoading = true;
+  try {
+    const {FaceLandmarker, FilesetResolver} = await import(CDN + '/vision_bundle.mjs');
+    faceModel = await FaceLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(CDN + '/wasm'), {
+      baseOptions: {modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task', delegate: 'GPU'},
+      runningMode: 'VIDEO', numFaces: 2
+    });
+    lines = FaceLandmarker.FACE_LANDMARKS_CONTOURS;
+  } catch (e) { console.warn(e); }   // без контура лица всё остальное работает
+  faceLoading = false;
+}
+async function loadTracker() {
+  const {HandLandmarker, FilesetResolver} = await import(CDN + '/vision_bundle.mjs');
+  const files = await FilesetResolver.forVisionTasks(CDN + '/wasm');
+  const make = delegate => HandLandmarker.createFromOptions(files, {
+    baseOptions: {modelAssetPath: MODEL, delegate}, runningMode: 'VIDEO', numHands: 1
+  });
+  try { return await make('GPU'); } catch { return await make('CPU'); }
+}
+
+async function start(useStereo) {
+  stereo = useStereo;
+  awake = true; manual = false; startWake();
+  // звук можно включить только по настоящему нажатию
+  audio ||= new (window.AudioContext || window.webkitAudioContext)();
+  audio.resume();
+  window.speechSynthesis?.speak(new SpeechSynthesisUtterance(''));   // iPhone разрешает голос только после нажатия
+  $('testbox').innerHTML = '';
+  look = home = null;
+  // iPhone спрашивает доступ к датчикам движения только после нажатия
+  window.DeviceOrientationEvent?.requestPermission?.().catch(() => {});
+  $('vr').disabled = $('flat').disabled = true;
+  $('msg').textContent = 'Загружаю камеру и модель…';
+  // Полный экран нужно запрашивать сразу после нажатия
+  document.documentElement.requestFullscreen?.()
+    .then(() => screen.orientation?.lock?.('landscape')).catch(() => {});
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: {facingMode: 'environment', width: {ideal: 640}, height: {ideal: 480}, frameRate: {ideal: 60}}
+    });
+    // Сверхширокая камера 0.5x, если браузер её показывает (названия видны только после разрешения)
+    wide = false;
+    const ultra = (await navigator.mediaDevices.enumerateDevices()).find(d =>
+      d.kind === 'videoinput' && /ultra|сверхшир/i.test(d.label) && !/front|фронт|передн/i.test(d.label));
+    if (ultra) try {
+      stream.getTracks().forEach(t => t.stop());
+      stream = await navigator.mediaDevices.getUserMedia({video: {deviceId: {exact: ultra.deviceId},
+        width: {ideal: 640}, height: {ideal: 480}, frameRate: {ideal: 60}}});
+      wide = true;
+    } catch { stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}}); }
+    video.srcObject = stream;
+    await video.play();
+    tracker ||= await loadTracker();
+    navigator.wakeLock?.request('screen').catch(() => {});
+    go('menu');
+    if (faceOn) loadFace();
+    hidden = false;
+    const id = $('link').value.match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{11})/)?.[1];
+    if (id && !videos.includes(id)) videos.unshift(id);
+    current = 0;
+    hud.style.display = $('stage').style.display = $('flip').style.display = $('exit').style.display = 'block';
+    running = true;
+    screen_.style.display = 'block';
+    $('msg').textContent = '';
+    requestAnimationFrame(frame);
+  } catch (e) {
+    stop();
+    $('msg').textContent = 'Не удалось запустить. Откройте страницу по https, разрешите камеру и проверьте интернет. (' + e.message + ')';
+  }
+  $('vr').disabled = $('flat').disabled = false;
+}
+
+function stop() {
+  running = false;
+  stream?.getTracks().forEach(t => t.stop());
+  screen_.style.display = hud.style.display = $('stage').style.display = $('flip').style.display = $('exit').style.display = 'none';
+  removeVideo();
+  awake = false; stopWake(); rec?.abort(); $('save').style.display = 'none'; $('mic').style.display = $('sound').style.display = 'none';
+  if (document.fullscreenElement) document.exitFullscreen();
+}
+
+function frame() {
+  if (!running) return;
+  const t = performance.now();
+  if (t - drawn < 15) { requestAnimationFrame(frame); return; }   // до 60 кадров
+  const step = Math.min((t - drawn) / 1000, .05);
+  drawn = t;
+  const dpr = 1;   // меньше пикселей, меньше лагов
+  const W = Math.round(innerWidth * dpr), H = Math.round(innerHeight * dpr);
+  if (screen_.width !== W || screen_.height !== H) { screen_.width = W; screen_.height = H; }
+  const w = stereo ? Math.floor(W / 2) : W;
+  if (eye.width !== w || eye.height !== H) { eye.width = w; eye.height = H; }
+
+  // Видео заполняет область глаза без искажения пропорций
+  const s = wide && stereo ? w * 1.33 / Math.max(video.videoWidth, video.videoHeight)
+    : Math.max(w / video.videoWidth, H / video.videoHeight);
+  const vw = video.videoWidth * s, vh = video.videoHeight * s;
+  const ox = (w - vw) / 2, oy = (H - vh) / 2;
+  const key = page === 'player' && !room ? `${world} ${W} ${H}` : '';
+  const keep = key && key === still;
+  still = key;
+  for (let i = 0; i < (keep ? 0 : stereo ? 2 : 1); i++) {
+    out.save(); out.beginPath(); out.rect(i * w, 0, w, H); out.clip();
+    out.fillStyle = '#000'; out.fillRect(i * w, 0, w, H);
+    if (room && page !== 'fly' && page !== 'tag') out.drawImage(video, i * w + ox, oy, vw, vh);
+    else {
+      const turn = look && home ? Math.atan2(Math.sin(look.yaw - home.yaw), Math.cos(look.yaw - home.yaw)) : 0;
+      const tilt = look && home ? look.pitch - home.pitch : 0;
+      drawWorld(out, i * w, w, H, page === 'fly' ? 0 : turn + (page === 'tag' ? game.heading : 0), page === 'fly' ? 0 : tilt, stereo ? (i ? .06 : -.06) : 0);
+    }
+    out.restore();
+  }
+  if (hud.width !== W || hud.height !== H) { hud.width = W; hud.height = H; }
+  g.clearRect(0, 0, w, H);
+  if (look && !home) home = {...look};
+  let dx = 0, dy = 0;
+  if (look && pinned) {
+    const turn = Math.atan2(Math.sin(look.yaw - home.yaw), Math.cos(look.yaw - home.yaw));
+    dx = Math.max(-w * .3, Math.min(w * .3, -turn * w * (wide && stereo ? .5 : .9))); dy = (look.pitch - home.pitch) * w * (wide && stereo ? .5 : .9);
+  }
+  const depth = 0;   // без сдвига курсор точно попадает в кнопки
+  if (ui.width !== w || ui.height !== H) { ui.width = w; ui.height = H; }
+  const u = ui.getContext('2d');
+  u.clearRect(0, 0, w, H);
+
+  let busy = false;
+  if (video.currentTime !== lastTime && performance.now() - detected > every) {
+    busy = true;
+    detected = performance.now();
+    lastTime = video.currentTime;
+    const res = tracker.detectForVideo(video, performance.now());
+    if (page === 'tag') swing(res.landmarks);
+    every = Math.max(page === 'player' ? 80 : 30, Math.min(90, (performance.now() - detected) * 2));   // подстраиваемся под телефон
+    if (res.landmarks.length) { hands = [{points: res.landmarks[0]}]; seenAt = detected; }
+    else if (detected - seenAt > 250) hands = [];   // короткая потеря руки не сбивает управление
+  }
+
+  // Лицо ищем в другом кадре, чем руку, чтобы не лагало
+  if (faceOn && room && !busy && faceModel && performance.now() - faceAt > 160) {
+    faceAt = performance.now();
+    faces = faceModel.detectForVideo(video, faceAt).faceLandmarks;
+  }
+  if (faceOn && room) for (const face of faces) {
+    g.save(); g.strokeStyle = '#5ef2ff'; g.lineWidth = 2;
+    g.beginPath();
+    for (const {start, end} of lines) {
+      g.moveTo(ox + face[start].x * vw, oy + face[start].y * vh);
+      g.lineTo(ox + face[end].x * vw, oy + face[end].y * vh);
+    }
+    g.stroke(); g.restore();
+  }
+  const now = performance.now(), size = Math.min(w, H) * .14;
+  for (const k in view) view[k] += (win[k] - view[k]) * .35;   // окно плывёт плавно
+  const pw = w * .94 * view.s, ph = H * .68 * view.s;
+  const px = (w - pw) / 2 + dx + view.x * w, py = H * .39 - ph / 2 + dy + view.y * H;
+  $('mic').style.display = page === 'search' || page === 'ai' ? 'block' : 'none';
+  $('sound').style.display = page === 'player' ? 'block' : 'none';
+  placeVideo(w, px, py, pw, ph, depth);
+  const box = (x, y, bw, bh, color) => { u.fillStyle = color; u.beginPath(); u.roundRect(x, y, bw, bh, size * .2); u.fill(); };
+  const tile = (t, x, y, h, max) => {
+    const [icon, name] = t.split('\n');
+    if (!name) return text(t, x, y, Math.min(size * .36, h * .6), max);
+    text(icon, x, y - h * .14, h * .38, max); text(name, x, y + h * .27, Math.min(size * .26, h * .2), max);
+  };
+  const text = (t, x, y, px_, max) => { u.fillStyle = '#fff'; u.font = `600 ${px_}px system-ui`; u.fillText(t, x, y, max); };
+  u.textAlign = 'center'; u.textBaseline = 'middle';
+  if (page !== 'player' && page !== 'draw' && !isGame()) box(px - 8, py - 8, pw + 16, ph + 16, '#1c1e24e0');
+  if (page !== 'draw' && !isGame()) box(px, py + ph * 1.08, pw, ph * .21, '#1c1e24e0');
+
+  const title = {ai: voiceNote || 'Джарвис', camera: 'Окно в реальность', gallery: photos.length ? 'Галерея' : 'Снимков пока нет', photo: 'Фото', portal: 'Поиск', games: 'Игры', media: 'Видео', tools: 'Инструменты', worlds: 'Выберите мир', shorts: shortsNote, calc: calc || '0', timer: 'Таймер', weather: 'Погода рядом', notes: notes.length ? 'Заметки' : 'Заметок пока нет', youtube: note || 'YouTube: щипните по видео', menu: 'Библиотека · камера ' + (wide ? '0.5×' : '1×'), settings: 'Настройки', search: voiceNote || query || 'Наберите или скажите', bubbles: 'Очки: ' + score,
+    xo: winner(board) ? 'Победил ' + winner(board) : board.every(Boolean) ? 'Ничья' : 'Вы играете X'}[page];
+  if (title) text(title, px + pw / 2, py + ph * .07, size * .38, pw);
+
+  if (page === 'results') {
+    const r = results?.[result];
+    text(!results ? 'Ищу…' : r ? r.title : 'Ничего не найдено', px + pw / 2, py + ph * .08, size * .4, pw);
+    if (r) {
+      const line = size * .36; let row = '', y = py + ph * .2;
+      u.textAlign = 'left';
+      for (const word of r.extract.split(/\s+/)) {
+        u.font = `600 ${size * .25}px system-ui`;
+        if (u.measureText(row + word).width > pw * .94) {
+          text(row, px + pw * .03, y, size * .25); row = ''; y += line;
+          if (y > py + ph * .78) break;
+        }
+        row += word + ' ';
+      }
+      if (y <= py + ph * .78) text(row, px + pw * .03, y, size * .25);
+      u.textAlign = 'center';
+    }
+  }
+
+  if (page === 'player' && !hidden) text('Нет звука? Нажмите «Включить звук» или коснитесь видео', px + pw / 2, py + ph * .795, size * .2, pw);
+  if (!hidden && page === 'timer') {
+    const left = timerEnd ? Math.max(0, timerEnd - Date.now()) : timerLeft, sec = Math.ceil(left / 1000);
+    text(left ? `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}` : 'Время вышло!', px + pw / 2, py + ph * .38, size * .9, pw);
+  }
+  if (!hidden && page === 'weather') weather.forEach((line, i) => text(line, px + pw / 2, py + ph * (.25 + i * .14), size * (i ? .3 : .7), pw));
+  if (!hidden && page === 'notes') notes.forEach((line, i) => text('• ' + line, px + pw / 2, py + ph * (.2 + i * .12), size * .28, pw * .94));
+  $('save').style.display = page === 'photo' && !hidden ? 'block' : 'none';
+  if (!hidden && (page === 'camera' || page === 'photo')) {
+    const source = page === 'camera' ? video : image(photos[shown_] || '');
+    const sw = source.videoWidth || source.naturalWidth, sh = source.videoHeight || source.naturalHeight;
+    if (sw) {
+      const k = Math.min(pw * .96 / sw, ph * .68 / sh), iw = sw * k, ih = sh * k;
+      u.drawImage(source, px + (pw - iw) / 2, py + ph * .13, iw, ih);
+      if (page === 'camera' && performance.now() - flash < 150) { u.fillStyle = '#ffffffcc'; u.fillRect(px + (pw - iw) / 2, py + ph * .13, iw, ih); }
+    }
+    if (shootAt) {
+      const left = Math.ceil((shootAt - performance.now()) / 1000);
+      if (left <= 0) { shootAt = 0; snap(); }
+      else text(left, px + pw / 2, py + ph * .46, size * 1.2, pw);
+    }
+  }
+  if (!hidden && page === 'ai') {
+    u.font = `600 ${size * .28}px system-ui`;
+    let line = '', y = py + ph * .2;
+    for (const word of said.split(/\s+/)) {
+      if (u.measureText(line + word).width > pw * .9 && line) { text(line, px + pw / 2, y, size * .28, pw * .94); line = ''; y += size * .38; u.font = `600 ${size * .28}px system-ui`; }
+      if (y > py + ph * .72) break;
+      line += word + ' ';
+    }
+    if (y <= py + ph * .72) text(line, px + pw / 2, y, size * .28, pw * .94);
+  }
+  const tips = [], pinches = [];
+  // Точка нажатия: посередине между большим и указательным, при щипке она почти не сдвигается
+  const aim = p => ({x: (p[4].x + p[8].x) / 2, y: (p[4].y + p[8].y) / 2});
+  for (const hand of hands) {
+    const goal = hand.points.map(l => ({x: ox + l.x * vw, y: oy + l.y * vh}));
+    const palmNow = Math.hypot(goal[0].x - goal[9].x, goal[0].y - goal[9].y) || 1;
+    // медленное движение сглаживается сильно, быстрое почти без задержки
+    const p = shown = goal.map((t, i) => {
+      if (!shown) return t;
+      const k = Math.min(.85, .15 + Math.hypot(t.x - shown[i].x, t.y - shown[i].y) / palmNow * 2);
+      return {x: shown[i].x + (t.x - shown[i].x) * k, y: shown[i].y + (t.y - shown[i].y) * k};
+    });
+    tips.push(aim(p));
+    g.strokeStyle = '#eef3ff'; g.lineWidth = size * .05;
+    g.globalAlpha = .35;
+    for (const chain of LINKS) {
+      g.beginPath();
+      chain.forEach((n, i) => i ? g.lineTo(p[n].x, p[n].y) : g.moveTo(p[n].x, p[n].y));
+      g.stroke();
+    }
+    const c = aim(p);
+    g.globalAlpha = 1;
+    g.fillStyle = g.strokeStyle = '#ffd166'; g.lineWidth = 4;
+    // кольцо сжимается по мере сближения пальцев
+    g.beginPath(); g.arc(c.x, c.y, size * (.11 + Math.max(0, Math.min(1, gap - .5)) * .2), 0, 7); g.stroke();
+    g.beginPath(); g.arc(c.x, c.y, size * (pinched ? .11 : .04), 0, 7); g.fill();
+  }
+
+  // Полоса перемещения: щипок и тащить. Рука ближе к камере или дальше меняет расстояние
+  const bar = {x: px + pw * .3, y: py + ph * 1.3 + 2, w: pw * .4, h: size * .25};
+  const corner = {x: px + pw, y: py + ph};
+  if (shown) {
+    const d = (a, b) => Math.hypot(shown[a].x - shown[b].x, shown[a].y - shown[b].y);
+    const palm = d(0, 9) || 1, was = pinched;
+    pinched = d(4, 8) / palm < (was ? .75 : .5);
+    click = pinched && !was;
+    const m = {x: (shown[4].x + shown[8].x) / 2, y: (shown[4].y + shown[8].y) / 2}, at = m;
+    gap = d(4, 8) / palm;
+    const onBar = at.x > bar.x - size * .5 && at.x < bar.x + bar.w + size * .5 && Math.abs(at.y - bar.y - bar.h / 2) < size * .6;
+    const onCorner = Math.hypot(at.x - corner.x, at.y - corner.y) < size * .6;
+    if (pinched && !was && !hidden && page !== 'draw' && !isGame() && (onBar || onCorner))
+      grab = {...m, palm, s: win.s, startX: m.x, resize: onCorner};
+    if (!pinched) grab = null;
+    if (grab) {
+      if (grab.resize) win.s = Math.max(.5, Math.min(1.3, grab.s + (m.x - grab.startX) * 2 / (w * .94)));
+      else {
+        win.x += (m.x - grab.x) / w; win.y += (m.y - grab.y) / H;
+        win.s = Math.max(.5, Math.min(1.3, grab.s * palm / grab.palm));   // дальше или ближе рукой
+      }
+      grab.x = m.x; grab.y = m.y;
+    }
+  }
+  if (page !== 'draw' && !isGame()) {
+    box(bar.x, bar.y, bar.w, bar.h, grab && !grab.resize ? '#4c7dff' : '#eef3ffdd');
+    u.strokeStyle = grab?.resize ? '#4c7dff' : '#eef3ffdd'; u.lineWidth = 5;
+    u.beginPath(); u.arc(corner.x - size * .12, corner.y - size * .12, size * .22, 0, Math.PI / 2); u.stroke();
+  }
+  if (grab) tips.length = 0;
+
+  if (!hidden && page === 'fly') {
+    const f = w * .6, aim_ = tips[0];
+    if (game.lives > 0) {
+      const speed = 5 + game.level;
+      travel += speed * step;
+      if (aim_) steer += (Math.max(-4, Math.min(4, (aim_.x / w - .5) * 10)) - steer) * Math.min(1, step * 5);
+      for (const t of game.things) {
+        t.z -= speed * step; t.spin += step * 2;
+        if (t.z > 2) continue;
+        if (Math.abs(t.x - steer) < .9) {
+          if (t.good) {
+            game.score++; beep(600, 1400, .12, 'sine');
+            if (game.score % 5 === 0) { game.level++; world = (world + 1) % 6; beep(300, 1200, .5, 'triangle'); }
+          } else { game.lives--; beep(160, 50, .4, 'sawtooth'); }
+        }
+        Object.assign(t, star(22));
+      }
+    }
+    for (const t of [...game.things].sort((a, b) => b.z - a.z))
+      cube(u, {...t, x: t.x - steer, y: .9}, w / 2, H / 2, f, t.good ? '#ffd166' : '#ff4d5e');
+    u.fillStyle = '#5ef2c2'; u.beginPath();
+    u.moveTo(w / 2, H * .7); u.lineTo(w / 2 + size * .6, H * .7 + size * .6); u.lineTo(w / 2 - size * .6, H * .7 + size * .6); u.fill();
+    text(game.lives > 0 ? `Уровень ${game.level}   ★ ${game.score}   ${'❤️'.repeat(game.lives)}` : `Конец! Уровень ${game.level}, очки ${game.score}`, px + pw / 2, py + ph * .21, size * .34, pw);
+    text('Рука влево и вправо: жёлтые берите, красные обходите', px + pw / 2, py + ph * .29, size * .21, pw);
+  }
+  if (!hidden && page === 'tag') {
+    const aim_ = tips[0];
+    if (game.time > 0) {
+      game.time -= step;
+      // поворот: все видимые руки ушли к одному краю
+      const side = hands.length && game.prev?.length ? game.prev.reduce((n, h) => n + h.x, 0) / game.prev.length : .5;
+      if (side < .28 || side > .72) game.heading += (side > .5 ? 1.6 : -1.6) * step;
+      game.vy -= 11 * step; camY = Math.max(0, camY + game.vy * step);
+      if (camY === 0) game.vy = Math.max(0, game.vy);
+      game.speed *= Math.exp(-(camY > 0 ? .4 : 1.8) * step);   // в прыжке почти не тормозим
+      const turn = game.heading + (look && home ? Math.atan2(Math.sin(look.yaw - home.yaw), Math.cos(look.yaw - home.yaw)) : 0);
+      camX += Math.sin(turn) * game.speed * step; camZ += Math.cos(turn) * game.speed * step;
+      const far = Math.hypot(camX, camZ);
+      if (far > 14) { camX *= 14 / far; camZ *= 14 / far; }
+      game.things.forEach((m, n) => {
+        const d = Math.hypot(m.x - camX, m.z - camZ) || 1;
+        if (d < 1.5) { game.score++; beep(500, 1300, .2, 'sine'); Object.assign(m, runner(n + game.score)); return; }
+        if (d < 6) { m.x += (m.x - camX) / d * 1.6 * step; m.z += (m.z - camZ) / d * 1.6 * step; }
+        const r = Math.hypot(m.x, m.z);
+        if (r > 13) { m.x *= 13 / r; m.z *= 13 / r; }
+      });
+    }
+    text(game.time > 0 ? `Поймано: ${game.score}   ⏱ ${Math.ceil(game.time)}` : `Время вышло! Поймано: ${game.score}`, px + pw / 2, py + ph * .21, size * .36, pw);
+    text('Толкайтесь руками вниз. Резко: прыжок', px + pw / 2, py + ph * .29, size * .22, pw);
+  }
+  if (!hidden && isGame() && page !== 'fly' && page !== 'tag') {
+    const f = w * .6, cx = w / 2, cy = H / 2, aim_ = tips[0];
+    const meteor = page === 'meteor';
+    for (const t of [...game.things].sort((a, b) => b.z - a.z)) {
+      if (game.lives > 0) {
+        t.z -= (meteor ? 1.6 : 3) * (1 + game.score * .03) * step;
+        t.spin += step * 2;
+      }
+      const sx = cx + f * t.x / t.z, sy = cy + f * t.y / t.z, r = f * .6 / t.z;
+      const near = aim_ && Math.hypot(aim_.x - sx, aim_.y - sy) < r + size * .25;
+      cube(u, t, cx, cy, f, near ? '#ffd166' : meteor ? '#ff6b4a' : '#5ef2c2');
+      if (game.lives <= 0) continue;
+      if (meteor && click && near) { click = false; game.score++; beep(900, 120); Object.assign(t, newThing()); }
+      else if (t.z < 2) {
+        if (!meteor && near) { game.score++; beep(500, 1200, .12, 'sine'); }
+        else { game.lives--; beep(160, 50, .4, 'sawtooth'); }
+        Object.assign(t, newThing());
+      }
+    }
+    if (aim_ && !meteor) { u.strokeStyle = '#fff'; u.lineWidth = 5; u.beginPath(); u.arc(aim_.x, aim_.y, size * .45, 0, 7); u.stroke(); }
+    text(game.lives > 0 ? `Очки: ${game.score}   ${'❤️'.repeat(game.lives)}` : `Игра окончена! Очки: ${game.score}`, px + pw / 2, py + ph * .21, size * .36, pw);
+    text(meteor ? 'Наведите на куб и щипните' : 'Подставляйте кольцо под кубы', px + pw / 2, py + ph * .29, size * .22, pw);
+  }
+  if (page === 'run') {
+    if (click && !grab && !run.over && run.y === 0) run.v = 1.7;
+    if (!run.over) {
+      run.v -= 4.2 * step; run.y = Math.max(0, run.y + run.v * step);
+      if (run.y === 0) run.v = 0;
+      run.x -= (.45 + run.score * .02) * step;
+      if (run.x < -.08) { run.x = 1; run.score++; run.tall = .1 + Math.random() * .12; }
+      if (run.x < .23 && run.x + .07 > .15 && run.y < run.tall) run.over = true;
+    }
+    const X = v => px + v * pw, floor = py + ph * .8;
+    const block = (x, y, bw, bh, color) => { u.fillStyle = color; u.fillRect(x, y, bw, bh); };
+    block(px, py + ph * .14, pw, ph * .66, '#6ec6ff');
+    block(px, floor, pw, ph * .04, '#4caf50');
+    const hero = floor - run.y * ph;
+    block(X(.16), hero - ph * .08, pw * .06, ph * .08, '#2f6bd8');
+    block(X(.165), hero - ph * .14, pw * .05, ph * .06, '#ffd166');
+    block(X(run.x), floor - run.tall * ph, pw * .07, run.tall * ph, '#d9534f');
+    text(run.over ? 'Конец! Очки: ' + run.score : 'Щипок = прыжок. Очки: ' + run.score, px + pw / 2, py + ph * .07, size * .33, pw);
+  }
+
+  if (hidden) u.clearRect(0, 0, w, H);
+  frames.forEach(f => f.style.visibility = hidden ? 'hidden' : '');
+  const buttons = (hidden ? [{id: 'open', label: '▲ Открыть', x: .3, y: 1.1, w: .4, h: .17, act: () => hidden = false}] : items()).map(b => ({...b, x: px + b.x * pw, y: py + b.y * ph, w: b.w * pw, h: b.h * ph}));
+  const on = (b, m) => tips.some(t => t.x > b.x - m && t.x < b.x + b.w + m && t.y > b.y - m && t.y < b.y + b.h + m);
+  const cursor = tips[0];
+  const far = b => Math.hypot(cursor.x - b.x - b.w / 2, cursor.y - b.y - b.h / 2);
+  const hit = cursor && buttons.filter(b => on(b, size * .15)).sort((a, b) => far(a) - far(b))[0];
+  if (page === 'draw') {
+    if (!pinched || !cursor || hidden) drawing = false;
+    else {
+      if (click && !hit) { strokes.push({color: ink, points: []}); drawing = true; }
+      if (drawing) strokes[strokes.length - 1]?.points.push({x: (cursor.x - dx) / w, y: (cursor.y - dy) / H});
+    }
+    u.lineCap = u.lineJoin = 'round'; u.lineWidth = size * .09;
+    for (const line of strokes) {
+      u.strokeStyle = line.color; u.beginPath();
+      line.points.forEach((q, i) => u[i ? 'lineTo' : 'moveTo'](q.x * w + dx, q.y * H + dy));
+      u.stroke();
+    }
+  }
+  for (const b of buttons) {
+    if (b.clear) continue;
+    if (b.img) {
+      if (b === hit) box(b.x - 4, b.y - 4, b.w + 8, b.h + 8, '#4c7dff');
+      box(b.x, b.y, b.w, b.h, '#3a3d46');
+      if (b.img.complete && b.img.naturalWidth) u.drawImage(b.img, b.x + 3, b.y + 3, b.w - 6, b.h * .74);
+      if (b.label) text(b.label, b.x + b.w / 2, b.y + b.h * .88, size * .2, b.w * .94);
+      continue;
+    }
+    box(b.x, b.y, b.w, b.h, page === 'bubbles' && b.label === '●' ? '#ff6b9a' : '#3a3d46');
+    if (b === hit) box(b.x, b.y, b.w, b.h, '#4c7dff');
+    tile(b.label, b.x + b.w / 2, b.y + b.h / 2, b.h, b.w * .9);
+  }
+  if (hit && click) { click = false; hit.act(); }
+  if (click && !hit && !grab && page !== 'run' && page !== 'draw' && !isGame()) {
+    if (now - lastPinch < 500) { hidden = !hidden; lastPinch = 0; } else lastPinch = now;
+  }
+  click = false;
+
+  top_.clearRect(0, 0, W, H);
+  for (let i = 0; i < (stereo ? 2 : 1); i++) {
+    top_.save(); top_.beginPath(); top_.rect(i * w, 0, w, H); top_.clip();
+    top_.drawImage(ui, i * w + (i ? -depth : depth), 0);
+    top_.drawImage(eye, i * w, 0);   // руки совпадают с камерой
+    top_.restore();
+  }
+  if (stereo) {
+    top_.fillStyle = '#000'; top_.fillRect(w - 2, 0, 4, H);
+  }
+  requestAnimationFrame(frame);
+}
+
+$('vr').onclick = () => start(true);
+$('flat').onclick = () => start(false);
+$('exit').onclick = stop;
+const flip = () => $('stage').classList.toggle('flip');
+$('flip').onclick = flip;
+</script>
+</body>
+</html>
