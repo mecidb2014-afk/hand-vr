@@ -101,13 +101,20 @@ addEventListener('deviceorientation', e => {
   look = {yaw: Math.atan2(x, y), pitch: Math.asin(Math.max(-1, Math.min(1, z)))};
 });
 
-const send = func => frames.forEach((f, i) => {
+const send = (func, args = []) => frames.forEach((f, i) => {
   if (func === 'unMute' && i) return;
-  f.contentWindow.postMessage(JSON.stringify({event: 'command', func, args: []}), '*');
+  f.contentWindow.postMessage(JSON.stringify({event: 'command', func, args}), '*');
 });
-function closeVideo() { frames.forEach(f => f.remove()); frames = []; }
+function closeVideo() { send('pauseVideo'); frames.forEach(f => f.style.display = 'none'); }
+function removeVideo() { frames.forEach(f => f.remove()); frames = []; }
 function openVideo() {
-  closeVideo(); paused = false;
+  paused = false;
+  if (frames.length === (stereo ? 2 : 1)) {
+    frames.forEach(f => f.style.display = '');
+    send('loadVideoById', [videos[current]]);
+    return;
+  }
+  removeVideo();
   for (let i = 0; i < (stereo ? 2 : 1); i++) {
     const f = document.createElement('iframe');
     f.allow = 'autoplay; encrypted-media';
@@ -291,7 +298,7 @@ function stop() {
   running = false;
   stream?.getTracks().forEach(t => t.stop());
   screen_.style.display = hud.style.display = $('stage').style.display = $('flip').style.display = $('exit').style.display = 'none';
-  closeVideo();
+  removeVideo();
   if (document.fullscreenElement) document.exitFullscreen();
 }
 
@@ -402,6 +409,7 @@ function frame() {
     }
   }
 
+  if (page === 'player' && !hidden) text('Нет звука? Один раз коснитесь видео пальцем', px + pw / 2, py + ph * .795, size * .2, pw);
   const tips = [], pinches = [];
   // Точка нажатия: посередине между большим и указательным, при щипке она почти не сдвигается
   const aim = p => ({x: (p[4].x + p[8].x) / 2, y: (p[4].y + p[8].y) / 2});
