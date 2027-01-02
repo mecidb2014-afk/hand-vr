@@ -13,6 +13,7 @@ iframe{position:fixed;z-index:1;border:0;border-radius:10px;background:#000}
 #stage{position:fixed;inset:0;display:none}
 #stage.flip{transform:rotate(180deg)}
 #mic{display:none;position:fixed;z-index:3;top:8px;right:8px;width:auto;padding:.6rem 1rem;margin:0}
+#sound{display:none;position:fixed;z-index:3;bottom:24px;right:8px;width:auto;padding:.6rem 1rem;margin:0}
 #flip{display:none;position:fixed;z-index:3;top:8px;left:60px;width:44px;padding:.5rem 0;margin:0}
 input{box-sizing:border-box;width:100%;padding:.9rem;border-radius:12px;border:2px solid #5ef2c2;font-size:16px}
 main{max-width:28rem;margin:auto;padding:2rem 1.25rem}
@@ -41,6 +42,7 @@ button.alt{background:none;color:#5ef2c2}
 </main>
 <div id="stage"><canvas id="screen"></canvas>
 <canvas id="hud"></canvas></div>
+<button id="sound">🔊 Включить звук</button>
 <button id="mic">🎤 Сказать</button>
 <button id="flip" aria-label="Перевернуть экран">⟲</button>
 <button id="exit" aria-label="Выйти">✕</button>
@@ -78,6 +80,7 @@ function listen() {
   try { rec.start(); } catch { voiceNote = 'Коснитесь кнопки «Сказать» на экране'; }
 }
 $('mic').onclick = listen;
+$('sound').onclick = () => { send('unMute'); send('setVolume', [100]); send('playVideo'); paused = false; };
 const picture = id => { const i = new Image(); i.src = `https://i.ytimg.com/vi/${id}/mqdefault.jpg`; return i; };
 const card = (id, title) => ({id, title, img: picture(id)});
 
@@ -149,7 +152,7 @@ function openVideo() {
     const f = document.createElement('iframe');
     f.allow = 'autoplay; encrypted-media';
     f.referrerPolicy = 'strict-origin-when-cross-origin';
-    f.src = `https://www.youtube.com/embed/${videos[current]}?playsinline=1&enablejsapi=1&mute=${i}`;
+    f.src = `https://www.youtube.com/embed/${videos[current]}?autoplay=1&mute=1&playsinline=1&enablejsapi=1`;
     f.onload = () => f.contentWindow.postMessage('{"event":"listening","id":1}', '*');
     $('stage').append(f); frames.push(f);
   }
@@ -331,7 +334,7 @@ function stop() {
   stream?.getTracks().forEach(t => t.stop());
   screen_.style.display = hud.style.display = $('stage').style.display = $('flip').style.display = $('exit').style.display = 'none';
   removeVideo();
-  rec?.abort(); $('mic').style.display = 'none';
+  rec?.abort(); $('mic').style.display = $('sound').style.display = 'none';
   if (document.fullscreenElement) document.exitFullscreen();
 }
 
@@ -408,6 +411,7 @@ function frame() {
   const pw = w * .94 * view.s, ph = H * .68 * view.s;
   const px = (w - pw) / 2 + dx + view.x * w, py = H * .39 - ph / 2 + dy + view.y * H;
   $('mic').style.display = page === 'search' ? 'block' : 'none';
+  $('sound').style.display = page === 'player' ? 'block' : 'none';
   placeVideo(w, px, py, pw, ph, depth);
   const box = (x, y, bw, bh, color) => { u.fillStyle = color; u.beginPath(); u.roundRect(x, y, bw, bh, size * .2); u.fill(); };
   const tile = (t, x, y, h, max) => {
@@ -443,7 +447,7 @@ function frame() {
     }
   }
 
-  if (page === 'player' && !hidden) text('Коснитесь ▶ на видео пальцем, чтобы играло со звуком', px + pw / 2, py + ph * .795, size * .2, pw);
+  if (page === 'player' && !hidden) text('Нет звука? Нажмите «Включить звук» или коснитесь видео', px + pw / 2, py + ph * .795, size * .2, pw);
   const tips = [], pinches = [];
   // Точка нажатия: посередине между большим и указательным, при щипке она почти не сдвигается
   const aim = p => ({x: (p[4].x + p[8].x) / 2, y: (p[4].y + p[8].y) / 2});
