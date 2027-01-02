@@ -60,15 +60,17 @@ try { $('key').value = localStorage.getItem('ytkey') || ''; } catch {}
 const picture = id => { const i = new Image(); i.src = `https://i.ytimg.com/vi/${id}/mqdefault.jpg`; return i; };
 const card = (id, title) => ({id, title, img: picture(id)});
 
-async function findVideos() {
-  if (!query.trim()) return;
+async function findVideos(windy) {
+  if (windy !== true && !query.trim()) return;
   const key = $('key').value.trim();
   page = 'youtube'; first = 0;
   if (!key) { note = 'Для поиска нужен ключ на стартовом экране'; return; }
   try { localStorage.setItem('ytkey', key); } catch {}
   list_ = []; note = 'Ищу…';
   try {
-    const res = await fetch(`https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoEmbeddable=true&safeSearch=strict&maxResults=18&q=${encodeURIComponent(query)}&key=${encodeURIComponent(key)}`);
+    // для Windy31: только ролики его канала, выложенные до 2018 года
+    const filter = windy === true ? 'channelId=UCZUrS0zDszsXI_5ir_tI3cg&order=date&publishedBefore=2018-01-01T00:00:00Z' : 'q=' + encodeURIComponent(query);
+    const res = await fetch(`https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoEmbeddable=true&safeSearch=strict&maxResults=18&${filter}&key=${encodeURIComponent(key)}`);
     const data = await res.json();
     if (data.error) throw new Error(data.error.message);
     const clean = t => t.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, '&');
@@ -199,6 +201,7 @@ function items() {
       list[list.length - 1].img = v.img;
     });
     row([['🔍 Найти видео', () => { forVideo = true; query = ''; go('search'); }],
+      ['⭐ Windy31', () => findVideos(true)],
       ['Ещё ▶', () => first = first + 6 < (list_?.length || 0) ? first + 6 : 0]], .84, .15);
   } else if (page === 'player') {
     // щипок по самому видео: пауза и продолжение
